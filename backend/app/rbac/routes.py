@@ -585,7 +585,12 @@ async def assign_user_permission(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     await rbac_service.assign_user_permission(
-        user_id, payload.permission_id, is_granted=payload.is_granted, granted_by=current_user.id
+        user_id,
+        payload.permission_id,
+        is_granted=payload.is_granted,
+        granted_by=current_user.id,
+        actor_is_super_admin=current_user.is_super_admin,
+        actor_permissions=set(current_user.permissions or ()),
     )
     await _notify_permissions_updated(dispatcher, actor_id=current_user.id, user_id=user_id)
     await audit_service.record(
@@ -618,7 +623,12 @@ async def remove_user_permission(
     audit_service: AuditService = Depends(get_audit_service),
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
-    await rbac_service.remove_user_permission(user_id, permission_id)
+    await rbac_service.remove_user_permission(
+        user_id,
+        permission_id,
+        actor_id=current_user.id,
+        actor_is_super_admin=current_user.is_super_admin,
+    )
     await _notify_permissions_updated(dispatcher, actor_id=current_user.id, user_id=user_id)
     await audit_service.record(
         action=AuditAction.USER_OVERRIDE_REMOVED,
@@ -652,7 +662,11 @@ async def set_user_permissions_bulk(
 ) -> dict:
     overrides_tuples = [(item.permission_id, item.is_granted) for item in payload.overrides]
     count = await rbac_service.set_user_permissions_bulk(
-        user_id, overrides_tuples, granted_by=current_user.id
+        user_id,
+        overrides_tuples,
+        granted_by=current_user.id,
+        actor_is_super_admin=current_user.is_super_admin,
+        actor_permissions=set(current_user.permissions or ()),
     )
     await _notify_permissions_updated(dispatcher, actor_id=current_user.id, user_id=user_id)
     await audit_service.record(
@@ -703,6 +717,8 @@ async def clone_permission_set(
         target_type=payload.target_type,
         target_id=payload.target_id,
         cloned_by=current_user.id,
+        actor_is_super_admin=current_user.is_super_admin,
+        actor_permissions=set(current_user.permissions or ()),
     )
     await _notify_permissions_updated(
         dispatcher,

@@ -229,7 +229,16 @@ export function SaleProcessFormPage() {
     setTotalContainerCbm(Number(o.total_container_cbm) || 0.0);
 
     if (o.items && o.items.length > 0) {
-      setItems(o.items.map((it) => ({ ...it, uom: it.uom || "NOS", was_spare: Boolean(it.is_spare) })));
+      setItems(
+        o.items.map((it) => ({
+          ...it,
+          uom: it.uom || "NOS",
+          was_spare: Boolean(it.is_spare),
+          is_from_local_purchase:
+            it.is_from_local_purchase ??
+            Boolean(Number(it.unit_price_rmb_with_vat) > 0 && it.supplier_name),
+        }))
+      );
     }
   };
 
@@ -2511,17 +2520,26 @@ export function SaleProcessFormPage() {
                 {(() => {
                   const spareCount = items.filter((it) => it.is_spare).length;
                   const machineCount = items.length - spareCount;
+                  const notPurchasedCount = items.filter((it) => !it.is_from_local_purchase).length;
                   return (
                     <>
                       <span style={{ fontSize: "14px", fontWeight: 700, color: "#1e293b" }}>
                         📦 Planned Line Items ({items.length} Products{spareCount > 0 ? `: ${machineCount} Machines, ${spareCount} Spares` : ""})
                       </span>
-                      {spareCount > 0 && (
-                        <div style={{ marginTop: "4px", fontSize: "11px", color: "#c2410c", background: "#fff7ed", border: "1px solid #fed7aa", padding: "2px 8px", borderRadius: "4px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                          <span>⚙️</span>
-                          <span><strong>{spareCount} Spare Part(s) selected:</strong> highlighted in light orange; will consolidate into 1 line on CI/PL, with full itemized breakdown on Sheet 2 (Spares).</span>
-                </div>
-                      )}
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: (spareCount > 0 || notPurchasedCount > 0) ? "4px" : "0" }}>
+                        {spareCount > 0 && (
+                          <div style={{ fontSize: "11px", color: "#c2410c", background: "#fff7ed", border: "1px solid #fed7aa", padding: "2px 8px", borderRadius: "4px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                            <span>⚙️</span>
+                            <span><strong>{spareCount} Spare Part(s) selected:</strong> highlighted in light orange; will consolidate into 1 line on CI/PL, with full itemized breakdown on Sheet 2 (Spares).</span>
+                          </div>
+                        )}
+                        {notPurchasedCount > 0 && (
+                          <div style={{ fontSize: "11px", color: "#b91c1c", background: "#fef2f2", border: "1px solid #fecaca", padding: "2px 8px", borderRadius: "4px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                            <span>⚠️</span>
+                            <span><strong>{notPurchasedCount} Not Locally Purchased:</strong> highlighted in red; price is 0.00 because no Confirmed/Inwarded Local Purchase was found.</span>
+                          </div>
+                        )}
+                      </div>
                     </>
                   );
                 })()}
@@ -2702,11 +2720,14 @@ export function SaleProcessFormPage() {
                   ) : (
                     items.map((item, idx) => {
                       const isSpare = Boolean(item.is_spare);
+                      const isNotPurchased = !item.is_from_local_purchase;
                       const isInvalid = invalidRateIds.has(idx);
 
-                      // If spare product, highlight in clean light orange!
+                      // Highlight rows without Local Purchase in red, spare products in light orange
                       const rowBg = isInvalid
                         ? "#fff1f2"
+                        : isNotPurchased
+                        ? "#fef2f2"
                         : isSpare
                         ? "#fff7ed"
                         : idx % 2 === 0
@@ -2718,12 +2739,12 @@ export function SaleProcessFormPage() {
                         key={item.id || idx}
                         data-row-index={idx}
                         style={{
-                          borderBottom: isSpare ? "1px solid #fed7aa" : "1px solid #f1f5f9",
+                          borderBottom: isNotPurchased ? "1px solid #fecaca" : isSpare ? "1px solid #fed7aa" : "1px solid #f1f5f9",
                           backgroundColor: rowBg,
                           transition: "background-color 0.3s",
                         }}
                       >
-                        <td style={{ padding: "6px 8px", color: isSpare ? "#c2410c" : "#94a3b8", fontWeight: isSpare ? 700 : 400, textAlign: "center" }}>{idx + 1}</td>
+                        <td style={{ padding: "6px 8px", color: isNotPurchased ? "#dc2626" : isSpare ? "#c2410c" : "#94a3b8", fontWeight: (isNotPurchased || isSpare) ? 700 : 400, textAlign: "center" }}>{idx + 1}</td>
 
                         <td style={{ padding: "6px 8px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "3px" }}>
@@ -2735,14 +2756,34 @@ export function SaleProcessFormPage() {
                                 flex: 1,
                                 padding: "4px 6px",
                                 borderRadius: "4px",
-                                border: isSpare ? "1px solid #fdba74" : "1px solid #cbd5e1",
-                                background: isSpare ? "#fffaf5" : "#ffffff",
+                                border: isNotPurchased ? "1px solid #fca5a5" : isSpare ? "1px solid #fdba74" : "1px solid #cbd5e1",
+                                background: isNotPurchased ? "#fff5f5" : isSpare ? "#fffaf5" : "#ffffff",
                                 fontSize: "12px",
                                 fontWeight: 600,
                                 boxSizing: "border-box",
                               }}
                               required
                             />
+                            {isNotPurchased && (
+                              <span
+                                title="No Confirmed or Inwarded Local Purchase found for this product"
+                                style={{
+                                  flexShrink: 0,
+                                  padding: "2px 7px",
+                                  borderRadius: "4px",
+                                  fontSize: "10.5px",
+                                  fontWeight: 700,
+                                  border: "1px solid #fca5a5",
+                                  background: "#fee2e2",
+                                  color: "#b91c1c",
+                                  letterSpacing: "0.2px",
+                                  userSelect: "none",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                Not Purchased
+                              </span>
+                            )}
                             {/* If spare product, show clean light-orange badge without emoji and non-clickable */}
                             {isSpare && (
                               <span
@@ -2918,12 +2959,13 @@ export function SaleProcessFormPage() {
                                     $ {totalUsd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                   </td>
                                   {/* 8. Unit Price(RMB) Including VAT — from Confirmed Local Purchase, editable */}
-                                  <td style={{ padding: "6px 6px", background: "#fefce8" }}>
+                                  <td style={{ padding: "6px 6px", background: isNotPurchased ? "#fee2e2" : "#fefce8" }}>
                                     <input
                                       type="number"
                                       step="0.01"
                                       min="0"
                                       placeholder="0.00"
+                                      title={isNotPurchased ? "Not Purchased: No Confirmed or Inwarded Local Purchase found for this product" : undefined}
                                       value={item.unit_price_rmb_with_vat === 0 ? "" : item.unit_price_rmb_with_vat}
                                       onFocus={(e) => e.target.select()}
                                       onChange={(e) => updateItem(idx, "unit_price_rmb_with_vat", parseFloat(e.target.value) || 0)}
@@ -2931,12 +2973,12 @@ export function SaleProcessFormPage() {
                                         width: "100%",
                                         padding: "4px 6px",
                                         borderRadius: "4px",
-                                        border: "1px solid #cbd5e1",
+                                        border: isNotPurchased ? "1px solid #fca5a5" : "1px solid #cbd5e1",
                                         fontSize: "11.5px",
                                         textAlign: "right",
                                         fontWeight: 600,
-                                        background: "#f0fdf4",
-                                        color: "#166534",
+                                        background: isNotPurchased ? "#fef2f2" : "#f0fdf4",
+                                        color: isNotPurchased ? "#b91c1c" : "#166534",
                                         boxSizing: "border-box",
                                       }}
                                     />

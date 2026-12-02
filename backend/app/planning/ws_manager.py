@@ -46,9 +46,17 @@ class PlanningConnectionManager:
     def __init__(self) -> None:
         self._sheets: dict[uuid.UUID, _SheetConnections] = {}
 
-    async def connect(self, sheet_id: uuid.UUID, user_id: uuid.UUID, websocket: WebSocket) -> None:
-        """Accept and register a new connection for a sheet."""
-        await websocket.accept()
+    async def connect(
+        self,
+        sheet_id: uuid.UUID,
+        user_id: uuid.UUID,
+        websocket: WebSocket,
+        *,
+        already_accepted: bool = False,
+    ) -> None:
+        """Accept (unless already accepted) and register a new connection for a sheet."""
+        if not already_accepted:
+            await websocket.accept()
         bucket = self._sheets.setdefault(sheet_id, _SheetConnections())
         bucket.sockets[websocket] = user_id
 

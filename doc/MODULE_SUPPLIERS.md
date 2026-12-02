@@ -588,3 +588,18 @@ The supplier list search bar (`placeholder="Search company, country, contact, ci
 5. **Products & Categories:**
    - Matches linked product categories, sub-categories, and catalogue products (`product_name`, `product_code`, `product_name_tally`, `product_name_invoice`).
 
+---
+
+### 7.12 Suppliers Table — Clean Typography, 2-Line Wrap & Hover Popover (`Suppliers.tsx`, `ItemPopoverCell.tsx`)
+
+1. **Wider Column Allocation:** `Category & Sub-Category` (`idx === 3`, `width: 215px`, `minWidth: 185px`, `maxWidth: 245px`) and `Products Supplied & Secondary` (`idx === 4`, `width: 240px`, `minWidth: 210px`, `maxWidth: 270px`) display full category and product titles without premature single-line clipping.
+2. **2-Line Wrapping (`maxLines={2}`):** Categories, Sub-Categories, Products Supplied (`ItemPopoverCell`), and Secondary Products (`TextPopoverCell`) wrap cleanly up to 2 lines (`-webkit-line-clamp: 2`).
+3. **Emoji-Free Table Cells & Clean `+N` Pills:** Removed `🏷️`, `📂`, `📦`, and `📍` emojis from the Suppliers table cells (Brand pill, Categories, Sub-Categories, Products Supplied, Secondary Products, and `+N` popover badges) for crisp enterprise readability.
+4. **Instant Styled Popover for Long Single Items (`showSinglePopover`):** Even when a supplier has only 1 linked item whose name exceeds 26 characters, hovering or clicking opens the styled portal popover showing the full name.
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Supplier Media Upload Validation (`AUD-040` — `suppliers/routes.py`):**
+  - Applied unified file size, extension allowlist, and magic-byte verification on `POST /api/v1/suppliers/upload-media`, blocking SVG/HTML Stored XSS payloads.

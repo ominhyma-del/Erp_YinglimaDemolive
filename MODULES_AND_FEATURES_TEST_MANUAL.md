@@ -348,13 +348,13 @@
 
 3. **COMPANY NAME:** Clickable company title opening the Detail Side Drawer.
 
-4. **PRODUCT CATEGORY:** Category badge with `+N` expander popover.
+4. **PRODUCT CATEGORY:** Category name with 2-line wrap and clean `+N` expander popover (emoji-free).
 
-5. **KEY STRENGTH SUB-CATEGORY:** Sub-category badges with popover.
+5. **KEY STRENGTH SUB-CATEGORY:** Sub-category name (`↳` prefix) with 2-line wrap and clean `+N` popover (emoji-free).
 
-6. **PRODUCTS SUPPLIED:** Linked product names with popover.
+6. **PRODUCTS SUPPLIED:** Linked product names with 2-line wrap (`215px` width) and hover/click popover for long single items or `+N` multiple items.
 
-7. **SECONDARY PRODUCTS:** Truncated text cell with view popover.
+7. **SECONDARY PRODUCTS:** 2-line wrapped text (`48` char threshold / `215px` width) with view popover for longer descriptions.
 
 8. **COUNTRY:** Country name.
 
@@ -638,9 +638,9 @@ Manage complete vendor team directory:
 
 4. **BUYER TYPE:** Dynamic type badge from Buyer Types master (e.g. End User, Trader, Distributor).
 
-5. **PRODUCT CATEGORIES:** Category badge with `+N` expander popover.
+5. **PRODUCT CATEGORIES:** Category name (`🏷️` icon) with 2-line wrap (`215px` width) and `+N` / single-item hover popover.
 
-6. **PRODUCT SUB CATEGORIES:** Sub-category badges with popover.
+6. **PRODUCT SUB CATEGORIES:** Sub-category name (bold `↳` prefix + `📁` icon) with 2-line wrap (`200px` width) and `+N` / single-item hover popover.
 
 7. **COUNTRY:** Country name.
 
@@ -2539,6 +2539,10 @@ Manage complete vendor team directory:
      - `✏️ Edit Order`: Opens edit form.
 
      - `🗑️ Delete Order`: Soft-deletes order.
+
+   - **Sale Process Form (`SaleProcessForm.tsx`) — Not Locally Purchased Warning:**
+     - [ ] Load a consignment or add a product with no Confirmed/Inwarded Local Purchase &rarr; verify price remains `0.00`, the row is highlighted in red (`#fef2f2`), the `Not Purchased` red badge appears next to the product name, the `UNIT PRICE (RMB) INCLUDING VAT` cell is tinted red, and the red summary warning banner (`⚠️ X Not Locally Purchased`) appears above the Planned Line Items table.
+     - [ ] Manually enter an RMB price on a `Not Purchased` row &rarr; verify the red warning highlight and `Not Purchased` badge remain visible.
 
 
 
@@ -4704,7 +4708,7 @@ A standardized suite of 8 production-grade Excel (`.xlsx`) files is maintained d
 | Test ID | Test Scenario | Steps | Expected Result |
 | :--- | :--- | :--- | :--- |
 | **TC-FILT-01** | Local Purchases Filter Header & Reset Button | 1. Navigate to `/purchase/local`.<br>2. Click the filter funnel button.<br>3. Inspect the top header of the filter card.<br>4. Select a Supplier, Status, and date range.<br>5. Click `Reset Filters`. | • Filter card header displays `<svg>` Funnel Icon + `Filter Options` on the left.<br>• Top-right shows a permanent `Reset Filters` button (`#f1f5f9` background, slate text).<br>• Clicking `Reset Filters` clears all selections, resets search, and returns pagination to Page 1. |
-| **TC-FILT-02** | Sale Process Filter Header & Reset Button | 1. Navigate to `/sale/process`.<br>2. Click the filter funnel button.<br>3. Inspect the top header row of the filter card.<br>4. Select a Buyer, pick a Consignment Code from the searchable dropdown (`All Consignments`), and pick a currency.<br>5. Click `Reset Filters`. | • Filter card header displays `Filter Options` with active count badge on left and `Reset Filters` on top-right.<br>• **Consignment Code** renders a searchable `SelectField` dropdown populated from `/sales/planning-consignments` merged with loaded order consignments, matching the adjacent Buyer dropdown and 38px height.<br>• Clicking `Reset Filters` instantly resets Buyer, Consignment, Currency, Dates, and Search, returning to Page 1. |
+| **TC-FILT-02** | Sale Process Filter Header & Reset Button | 1. Navigate to `/sale/process`.<br>2. Click the filter funnel button.<br>3. Inspect the top header row of the filter card.<br>4. Select a Buyer, enter a consignment code, and pick a currency.<br>5. Click `Reset Filters`. | • Filter card header displays `Filter Options` with active count badge on left and `Reset Filters` on top-right.<br>• Inputs have title-cased labels above them and uniform 38px heights.<br>• Clicking `Reset Filters` instantly resets Buyer, Consignment, Currency, Dates, and Search, returning to Page 1. |
 | **TC-FILT-03** | Provinces (States) Filter Header & Field Label | 1. Navigate to `/masters/states`.<br>2. Click the filter funnel button.<br>3. Inspect the Filter Options card. | • Header displays `Filter Options` on left and `Reset Filters` on top-right.<br>• The dropdown has a clear label `Country / National Level` positioned above it.<br>• Clicking `Reset Filters` clears the country filter and search, and reloads the full list. |
 | **TC-FILT-04** | Cities Filter Header & Cascading Labels | 1. Navigate to `/masters/cities`.<br>2. Click the filter funnel button.<br>3. Inspect the Filter Options card. | • Header displays `Filter Options` on left and `Reset Filters` on top-right.<br>• Two columns display labels `Country` and `Province / Region` above each searchable dropdown.<br>• Clicking `Reset Filters` resets both dropdowns to default. |
 | **TC-FILT-05** | Product Prices Filter Header & Reset Button | 1. Navigate to `/product-prices`.<br>2. Click the filter funnel button.<br>3. Inspect the Filter Options card. | • Header displays `Filter Options` on left and `Reset Filters` on top-right.<br>• All 4 filter dropdowns (Category, Sub Category, Brand, Pricing Status) span a clean, responsive 4-column grid.<br>• Clicking `Reset Filters` resets all 4 filters and text search in one click. |
@@ -4911,3 +4915,44 @@ A standardized suite of 8 production-grade Excel (`.xlsx`) files is maintained d
    - Grant a user only `productgallery.products.view` (without `suppliers.view`, `quotations.view`, or `delete`) -> verify **Product Gallery** appears in the sidebar, shows only **Product Photos**, and hides Supplier Visit Photos, Quotation Docs, and delete buttons; toggling `Delete Photos / Media` (`productgallery.delete`) enables media deletion without needing `product.update` or `supplier.update`.
 11. **Stock Movement 3-Tab View Permissions (`stock_movement.*`):**
    - Grant a user only `stock_movement.inward.view` -> verify **Stock Movement** appears in the sidebar, shows only **Inward Register** (hiding **Outward Register** and **Current Stock Ledger**), and `GET /stock/movements?movement_type=outward` / `GET /stock/balances` return `403`.
+
+
+### Test Case SEC-REL-01: Master Production Readiness Remediation Verification (2026-11-28)
+1. **Password Hashing & Legacy Upgrade (`BUG-001`):**
+   - Create a user and inspect `users.password_hash` in the isolated test DB -> verify it starts with `$argon2id$` and never stores plaintext. Log in with a legacy plaintext test row -> verify login succeeds once and immediately upgrades the stored hash to `$argon2id$`; verify invalid passwords never trigger rehashing.
+2. **Signed Inbound Webhook (`BUG-004`):**
+   - Call `POST /api/v1/inquiries/inbound-webhook` without signature -> expect `401`/`403`; with invalid HMAC or expired timestamp -> expect `401`; with valid HMAC-SHA256 + fresh timestamp -> expect `200`; replay exact same request -> expect `409 Conflict`; burst past rate limit -> expect `429 Too Many Requests`.
+3. **Financial Report Currency Integrity (`BUG-006`):**
+   - Load `/finance/report` with RMB-only, USD-only, and mixed-currency sales orders -> verify RMB rows show `¥` (never `$` and never divided/multiplied by `6.66`), USD rows show `$`, and mixed totals with missing rates show native breakdown / `"Rate unavailable"` without mixing raw currencies.
+4. **Direct Login Zero 401 Spam & Pre-Mount Route Guard (`BUG-019`, `BUG-027`):**
+   - Sign in directly to Yinglima_ERP -> open DevTools Network tab -> verify zero `401 POST /global/ecosystem-session/establish` calls.
+   - Sign in as a low-privilege user and navigate directly to `/audit`, `/rbac`, `/users`, `/trash`, `/finance/report`, and `/finance/vat-return` -> verify `<ForbiddenPage>` renders immediately with zero `403` bursts to those module APIs.
+5. **Sidebar Icons, Gallery Fallback & Authenticated Currency Rates (`BUG-018`, `BUG-025`, `BUG-029`):**
+   - Verify **Product Prices**, **Financial Report**, **Consignment Overview**, **VAT Return**, and **Inquiries** each display a unique icon in the sidebar.
+   - Open `/product-gallery` with a broken image URL -> verify clean placeholder renders with zero `"Storage Suspended (402)"` text.
+   - Call `GET /api/v1/masters/currencies/rates` without `Authorization` -> expect `401`/`403`; with valid Bearer JWT -> expect `200`.
+6. **Fresh PG18 Migration & Test DB Isolation (`BUG-005`, `BUG-013`):**
+   - Run `pytest tests/test_db_isolation_safety.py` -> verify Supabase/hosted DB URLs are rejected.
+   - On a fresh local PG18 database, run `alembic heads` (single head `h0c1d2e3f4a5`), `alembic upgrade head`, `alembic downgrade -1`, and `alembic upgrade head` -> verify all exit `0`.
+
+
+### Test Case SEC-REL-02: Production Readiness Targeted Remediation (2026-11-30)
+1. **Hardcoded Secret Removal & WeCom Security (`AUD-035`, `AUD-051`):**
+   - Run `pytest tests/test_wave1_security_remediation.py` -> verify `PEER_SERVICE_CREDENTIALS` defaults to `""`, WeCom credentials default to `""`, empty recipient list fails closed (never broadcasts `@all`), invalid signatures / replayed nonces / malformed XML DTDs are rejected.
+2. **Signed Public RFQ Tokens & Inbound Matching (`AUD-036`, `AUD-048`):**
+   - Generate a public RFQ quote token -> verify it is a signed 3-segment HS256 JWT; submitting with a tampered token, non-invited supplier, or second duplicate submit returns `400`/`403`/`409` without exposing PyJWT internals.
+   - Verify manual RFQ email sends reject spoofed `quote_url` origins and unregistered recipient emails.
+3. **Universal Search, RBAC Escalation & Self-PATCH Guards (`AUD-037`, `AUD-038`, `AUD-047a`):**
+   - Call `GET /api/v1/search` as a low-privilege user -> verify unauthorized modules (Users, Trash, Buyers, Organization) return zero records.
+   - Attempt to self-grant permissions or clone `super_admin` as a non-`super_admin`, or self-`PATCH` `position_id`/`manager_id` -> expect `403`.
+   - Call `POST /api/v1/masters/currencies/rates/sync` without `currency.update` -> expect `403`.
+4. **WebSocket Auth & Private Upload/Logo Security (`AUD-039`, `AUD-040`):**
+   - Connect to `WS /api/v1/planning/sheets/{id}/live` without `planning.view` -> expect close `4403`; connect with `planning.view` and send first-frame `{"action": "auth", "token": ...}` -> expect live subscription.
+   - Upload an `.svg` file to `/organizations/logo` or `/suppliers/upload-media` -> expect `400`; verify `GET /organizations/logo` emits `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
+   - Access `/uploads/private/...` without auth/module permission -> expect `401`/`403`.
+5. **Finance, Sales, Local Purchase & Stock Integrity (`AUD-044`, `AUD-045`, `AUD-048`, `AUD-049`):**
+   - Run `pytest tests/test_wave2_data_integrity.py` -> verify orphan payment rejection, overpayment cap, currency mismatch rejection, USD Local Purchase accurate conversion, pre-dispatch SO / pre-inward PO status enforcement, delete guards on dispatched SO / inwarded PO, CSV/XLSX formula neutralization, and dynamic currency symbol in sale notifications.
+6. **Route Ordering, Pre-Mount Route Guards, 401 Storm Prevention & UI Polish (`AUD-041`, `AUD-043`, `AUD-046`, `AUD-047a`, `AUD-049`, `AUD-050a`):**
+   - Run `pytest tests/test_wave5_contracts.py tests/test_wave4_perf_and_logging.py` -> verify `GET /api/v1/inquiries/sample-template` returns `200 text/csv`, `/api/v1/organizations/public` is registered once, and handled 4xx rollbacks emit zero `logger.exception` tracebacks.
+   - Run `npx vitest run src/tests/Wave5And6UiRemediation.test.tsx` -> verify unauthenticated `/inquiries` redirects to `/login`, unauthorized `/planning` blocks mount, and `ylm-sess-*` local sessions skip central verify with terminal 401 halting repeat retries.
+   - Verify `/inquiries` KPI counters (`Pending` + `Ongoing` + `Completed`) sum cleanly to `Total Order`, `/planning` Stuffing Date pills stay single-line (`nowrap`), and `/trash` scrolls horizontally without clipping Actions.

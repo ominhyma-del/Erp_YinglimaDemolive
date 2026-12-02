@@ -229,10 +229,14 @@ async def upload_product_image(
     Upload a product image to Cloud Storage (bucket 'yinglima-product-images'),
     falling back to local disk (uploads/products/) if cloud storage is unavailable.
     """
+    from app.common.storage import RASTER_IMAGE_EXTENSIONS, validate_file_upload
+
     content = await file.read()
+    filename = file.filename or "product_image.jpg"
+    validate_file_upload(filename, content, allowed_extensions=RASTER_IMAGE_EXTENSIONS, max_size=10 * 1024 * 1024)
     image_url, _ = await save_uploaded_file(
         content=content,
-        original_filename=file.filename or "product_image.jpg",
+        original_filename=filename,
         bucket="yinglima-product-images",
         local_subfolder="products",
         content_type=file.content_type,
@@ -269,7 +273,25 @@ async def get_product(
     product_id: uuid.UUID,
     request: Request,
     service: ProductService = Depends(get_product_service),
-    _current_user: CurrentUser = Depends(get_current_user),
+    _current_user: CurrentUser = Depends(
+        require_any_permission(
+            "product.view",
+            "supplier.view",
+            "buyer.view",
+            "inquiry.view",
+            "local_purchase.view",
+            "sale_process.view",
+            "planning.view",
+            "planning.read",
+            "product_price.view",
+            "productgallery.products.view",
+            "stock_movement.inward.view",
+            "stock_movement.outward.view",
+            "stock_movement.ledger.view",
+            "consignment_overview.view",
+            "vat_return.view",
+        )
+    ),
 ) -> dict:
     """Fetch a single product by ID (authenticated lookup)."""
     product = await service.get_by_id_or_raise(product_id)

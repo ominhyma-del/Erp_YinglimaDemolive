@@ -141,22 +141,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # from starting.
         logger.warning("Bootstrap admin existence check failed; continuing startup regardless.", exc_info=True)
 
-    # Start the background queue worker (Phase 4).
-    worker = get_worker()
-    await worker.start()
-
-    # Phase 3: bootstrap the built-in durable-events consumer registry
-    # and start the durable events worker (claim/dispatch/retry +
-    # NOTIFY-driven wake-up). Runs alongside, not instead of, the
-    # existing in-memory app.events WebSocket dispatch -- see
-    # app/durable_events/worker.py's own module docstring for exactly
-    # how the two connect.
+    # Phase 3: bootstrap the built-in durable-events consumer registry BEFORE starting
+    # background workers so consumers exist and startup DDL/bootstrap does not race workers.
     from app.database.engine import get_sessionmaker as _get_sessionmaker_p3
     from app.durable_events.service import bootstrap_default_consumers
     from app.durable_events.worker import get_durable_event_worker
 
     async with _get_sessionmaker_p3()() as _p3_session:
         await bootstrap_default_consumers(_p3_session)
+        await _p3_session.commit()
+
+    # Start the background queue worker (Phase 4).
+    worker = get_worker()
+    await worker.start()
 
     durable_events_worker = get_durable_event_worker()
     await durable_events_worker.start()
@@ -254,10 +251,12 @@ def create_application() -> FastAPI:
     app.add_middleware(AuditMiddleware)
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+    cors_origins = settings.cors_allowed_origins_list
+    cors_allow_credentials = settings.CORS_ALLOW_CREDENTIALS and "*" not in cors_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_allowed_origins_list,
-        allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
+        allow_origins=cors_origins,
+        allow_credentials=cors_allow_credentials,
         allow_methods=settings.cors_allowed_methods_list,
         allow_headers=settings.cors_allowed_headers_list,
     )
@@ -273,11 +272,21 @@ def create_application() -> FastAPI:
     (uploads_dir / "private").mkdir(exist_ok=True)
     (uploads_dir / "private" / "quotations").mkdir(parents=True, exist_ok=True)
 
+    _PRIVATE_SUBFOLDER_PERMS: dict[str, set[str]] = {
+        "quotations": {"inquiry.view", "sale_process.view", "local_purchase.view"},
+        "purchase_bills": {"local_purchase.view", "finance_report.view", "consignment_overview.view"},
+        "consignment_documents": {"consignment_overview.view", "consignment_overview.gallery.view", "finance_report.view"},
+        "finance": {"finance_report.view", "consignment_overview.view", "vat_return.view"},
+    }
+
     @app.get("/uploads/quotations/{filename}", summary="Download quotation attachment (authenticated)")
     async def download_quotation_attachment(
         filename: str,
-        _current_user: CurrentUser = Depends(get_current_user),
+        current_user: CurrentUser = Depends(get_current_user),
     ):
+        perms = set(current_user.permissions or ())
+        if not (current_user.is_super_admin or "*" in perms or (perms & _PRIVATE_SUBFOLDER_PERMS["quotations"])):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to access quotation attachments.")
         clean = sanitize_filename(filename)
         target = uploads_dir / "private" / "quotations" / clean
         if not target.is_file():
@@ -285,25 +294,45 @@ def create_application() -> FastAPI:
         if not target.is_file():
             raise HTTPException(status_code=404, detail="Quotation attachment not found.")
         base_path = uploads_dir.resolve()
-        if not str(target.resolve()).startswith(str(base_path)):
+        if not target.resolve().is_relative_to(base_path):
             raise HTTPException(status_code=400, detail="Invalid path traversal.")
-        return FileResponse(target)
+        return FileResponse(
+            target,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/uploads/private/{subfolder}/{filename}", summary="Download private file (authenticated)")
     async def download_private_file(
         subfolder: str,
         filename: str,
-        _current_user: CurrentUser = Depends(get_current_user),
+        current_user: CurrentUser = Depends(get_current_user),
     ):
         clean_sub = sanitize_filename(subfolder)
         clean_file = sanitize_filename(filename)
+        required_perms = _PRIVATE_SUBFOLDER_PERMS.get(clean_sub)
+        if required_perms is None:
+            raise HTTPException(status_code=403, detail="Access to this private attachment folder is not permitted.")
+        perms = set(current_user.permissions or ())
+        if not (current_user.is_super_admin or "*" in perms or (perms & required_perms)):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to access this private file.")
         target = (uploads_dir / "private" / clean_sub / clean_file).resolve()
         base_path = (uploads_dir / "private").resolve()
-        if not str(target).startswith(str(base_path)):
+        if not target.is_relative_to(base_path):
             raise HTTPException(status_code=400, detail="Invalid path traversal.")
         if not target.is_file():
             raise HTTPException(status_code=404, detail="Private file not found.")
-        return FileResponse(target)
+        return FileResponse(
+            target,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     # Public static uploads for product images, supplier media, and branding logos
     (uploads_dir / "branding").mkdir(exist_ok=True)

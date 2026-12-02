@@ -30,10 +30,10 @@ logger = get_logger(__name__)
 # Cache to avoid repeatedly hitting bucket check API
 _VERIFIED_BUCKETS: set[str] = set()
 
-# Whitelist of allowed file extensions
+# Whitelist of allowed file extensions (SVG excluded to prevent stored XSS)
 ALLOWED_EXTENSIONS: set[str] = {
-    # Images
-    "png", "jpg", "jpeg", "webp", "gif", "svg",
+    # Images (raster only)
+    "png", "jpg", "jpeg", "webp", "gif",
     # Documents
     "pdf", "csv", "xlsx", "xls", "doc", "docx", "txt", "xml", "json",
     # Archives (quotation packages, CAD files, supplier drawing bundles)
@@ -42,29 +42,46 @@ ALLOWED_EXTENSIONS: set[str] = {
     "mp4", "webm", "mov",
 }
 
+RASTER_IMAGE_EXTENSIONS: set[str] = {"png", "jpg", "jpeg", "webp", "gif"}
+DOCUMENT_EXTENSIONS: set[str] = {"pdf", "png", "jpg", "jpeg", "webp", "gif", "doc", "docx", "xls", "xlsx", "csv", "txt"}
+
 # Maximum allowed file size: 50MB
 MAX_FILE_SIZE: int = 50 * 1024 * 1024
 
-# Buckets intended for public access; all other buckets default to private/confidential
+# Buckets intended for public access; confidential buckets (purchase-bills, quotations, etc.) default to private
 PUBLIC_BUCKETS: set[str] = {
     "product-images",
     "supplier-media",
     "public-assets",
-    "quotations",
-    "purchase-bills",
-    "yinglima-purchase-bills",
     "yinglima-product-images",
     "yinglima-supplier-media",
-    "yinglima-quotations",
 }
 
 
 def is_bucket_public(bucket: str) -> bool:
-    """Return True if the bucket is configured as public, False if confidential."""
-    b = bucket.lower()
-    if b in PUBLIC_BUCKETS:
-        return True
-    return any(keyword in b for keyword in ("product", "supplier", "media", "asset", "public", "bill", "purchase"))
+    """Return True if the bucket is explicitly configured as public, False if confidential."""
+    return bucket.lower() in PUBLIC_BUCKETS
+
+
+def validate_magic_bytes(filename: str, content: bytes) -> None:
+    """Verify magic bytes match dangerous/executable-prone extensions (images, PDF, Office ZIP/OLE)."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    head = content[:16]
+    lower_head = content[:256].lstrip().lower()
+    if lower_head.startswith((b"<!doctype html", b"<html", b"<script", b"<svg", b"<?xml")) and ext in RASTER_IMAGE_EXTENSIONS | {"pdf"}:
+        raise BadRequestException(f"File content does not match allowed extension '.{ext}'.")
+    if ext == "png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise BadRequestException("Invalid PNG image file.")
+    if ext in ("jpg", "jpeg") and not head.startswith(b"\xff\xd8\xff"):
+        raise BadRequestException("Invalid JPEG image file.")
+    if ext == "gif" and not head.startswith((b"GIF87a", b"GIF89a")):
+        raise BadRequestException("Invalid GIF image file.")
+    if ext == "webp" and not (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        raise BadRequestException("Invalid WEBP image file.")
+    if ext == "pdf" and not head.startswith(b"%PDF-"):
+        raise BadRequestException("Invalid PDF document file.")
+    if ext in ("xlsx", "docx", "zip") and not head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        raise BadRequestException(f"Invalid '.{ext}' archive/document file.")
 
 
 def validate_file_upload(
@@ -74,7 +91,7 @@ def validate_file_upload(
     max_size: int = MAX_FILE_SIZE,
 ) -> None:
     """
-    Validate uploaded file content and extension against whitelisted formats.
+    Validate uploaded file content, size, extension, and magic bytes against whitelisted formats.
 
     Raises BadRequestException on validation failure.
     """
@@ -89,6 +106,7 @@ def validate_file_upload(
         raise BadRequestException(
             f"File extension '.{ext}' is not permitted. Allowed extensions: {', '.join(sorted(valid_exts))}."
         )
+    validate_magic_bytes(filename, content)
 
 
 def sanitize_filename(filename: str) -> str:

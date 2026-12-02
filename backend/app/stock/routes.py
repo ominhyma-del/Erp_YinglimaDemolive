@@ -66,15 +66,22 @@ async def list_stock_movements(
     ),
 ) -> dict:
     service = StockMovementService(db)
-    if movement_type == "inward" and "stock_movement.inward.view" not in current_user.permissions:
+    is_admin = bool(getattr(current_user, "is_super_admin", False) or "*" in current_user.permissions)
+    has_inward = is_admin or "stock_movement.inward.view" in current_user.permissions or "stock_movement.ledger.view" in current_user.permissions
+    has_outward = is_admin or "stock_movement.outward.view" in current_user.permissions or "stock_movement.ledger.view" in current_user.permissions
+    if movement_type == "inward" and not has_inward:
         from app.core.exceptions import ForbiddenException
         raise ForbiddenException("This action requires the 'stock_movement.inward.view' permission.")
-    if movement_type == "outward" and "stock_movement.outward.view" not in current_user.permissions:
+    if movement_type == "outward" and not has_outward:
         from app.core.exceptions import ForbiddenException
         raise ForbiddenException("This action requires the 'stock_movement.outward.view' permission.")
+    # If user holds only inward or only outward view (without ledger.view), scope unfiltered list accordingly (AUD-045)
+    effective_movement_type = movement_type
+    if effective_movement_type is None and not (has_inward and has_outward):
+        effective_movement_type = "inward" if has_inward else "outward"
     offset = (page - 1) * page_size
     movements, total = await service.list_movements(
-        movement_type=movement_type,
+        movement_type=effective_movement_type,
         source_type=source_type,
         status=status,
         date_from=date_from,
@@ -121,6 +128,12 @@ async def get_stock_movement_detail(
 ) -> dict:
     service = StockMovementService(db)
     movement = await service.get_movement(movement_id)
+    is_admin = bool(getattr(current_user, "is_super_admin", False) or "*" in current_user.permissions)
+    if not is_admin and "stock_movement.ledger.view" not in current_user.permissions:
+        needed = "stock_movement.inward.view" if movement.movement_type == "inward" else "stock_movement.outward.view"
+        if needed not in current_user.permissions:
+            from app.core.exceptions import ForbiddenException
+            raise ForbiddenException(f"This action requires the '{needed}' permission.")
     return build_success_response(
         data=StockMovementResponse.model_validate(movement).model_dump(mode="json"),
         request_id=getattr(request.state, "request_id", "-"),
@@ -187,7 +200,7 @@ async def extract_from_purchase(
     purchase_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_session),
     current_user: CurrentUser = Depends(
-        require_any_permission("stock_movement.inward.view", "stock_movement.outward.view", "stock_movement.ledger.view")
+        require_any_permission("stock_movement.inward.view", "local_purchase.view", "local_purchase.manage")
     ),
 ) -> dict:
     service = StockMovementService(db)
@@ -204,7 +217,7 @@ async def extract_from_sale_order(
     sale_order_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_session),
     current_user: CurrentUser = Depends(
-        require_any_permission("stock_movement.inward.view", "stock_movement.outward.view", "stock_movement.ledger.view")
+        require_any_permission("stock_movement.outward.view", "sale_process.view", "sale_process.manage")
     ),
 ) -> dict:
     service = StockMovementService(db)

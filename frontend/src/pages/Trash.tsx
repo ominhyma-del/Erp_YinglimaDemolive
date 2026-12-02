@@ -422,7 +422,8 @@ export function TrashPage() {
             background: "#ffffff",
             borderRadius: "10px",
             border: "1px solid #e2e8f0",
-            overflow: "hidden",
+            overflowX: "auto",
+            overflowY: "hidden",
             boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
           }}
         >

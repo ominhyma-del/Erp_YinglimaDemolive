@@ -24,6 +24,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # type: 
 from openpyxl.utils import get_column_letter  # type: ignore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.buyers.models import Buyer
 from app.common.currency import get_active_rates
@@ -729,7 +730,12 @@ class SaleService:
             order_date=payload.order_date,
             delivery_date=payload.delivery_date,
             currency=payload.currency or "RMB",
-            status=payload.status or "pending",
+            # Allow only pre-dispatch workflow states on create; never allow spoofing 'dispatched'/'lr' (AUD-045)
+            status=(
+                (payload.status or "pending").strip().lower()
+                if (payload.status or "pending").strip().lower() in ("pending", "confirmed", "sales_confirmed", "admin_approved")
+                else "pending"
+            ),
             total_basic=round(total_basic, 2),
             total_tax=round(total_tax, 2),
             total_amount=round(total_amount, 2),
@@ -758,7 +764,8 @@ class SaleService:
             from app.notifications.service import NotificationService
             sender_id = getattr(current_user, "id", None)
             buyer_label = created_order.buyer_name or "Buyer"
-            amt_str = f"₹{created_order.total_amount:,.2f}"
+            curr_label = (created_order.currency or "RMB").upper()
+            amt_str = f"{curr_label} {created_order.total_amount:,.2f}"
             await NotificationService.dispatch_event(
                 self.session,
                 event_key="sale_process_created",
@@ -776,7 +783,14 @@ class SaleService:
         order_id: uuid.UUID,
         payload: SaleOrderUpdate,
     ) -> SaleOrder:
-        order = await self.repo.get_by_id(order_id)
+        order_stmt = (
+            select(SaleOrder)
+            .options(selectinload(SaleOrder.items))
+            .where(SaleOrder.id == order_id, SaleOrder.deleted_at.is_(None))
+        )
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            order_stmt = order_stmt.with_for_update()
+        order = (await self.session.execute(order_stmt)).scalars().first()
         if not order:
             raise NotFoundException(f"Sale order {order_id} not found.")
 
@@ -910,6 +924,19 @@ class SaleService:
 
         return await self.repo.update(order)
 
+    async def delete_order(self, order_id: uuid.UUID, deleted_by: str | None = None) -> bool:
+        """Soft delete a sale order only if it has not been dispatched into stock movements (AUD-045)."""
+        order = await self.repo.get_by_id(order_id)
+        if not order:
+            return False
+        st = (order.status or "").strip().lower()
+        if order.stock_movement_id is not None or st in ("dispatched", "lr"):
+            raise BadRequestException(
+                f"Cannot delete sale order {order.order_no}: status is {st.upper()} and stock has already been dispatched. "
+                "Cancel or reverse the outward stock movement first."
+            )
+        return await self.repo.soft_delete(order_id, deleted_by=deleted_by)
+
     async def update_status(
         self,
         order_id: uuid.UUID,
@@ -917,7 +944,14 @@ class SaleService:
         remarks: str | None = None,
         lr_no: str | None = None,
     ) -> SaleOrder:
-        order = await self.repo.get_by_id(order_id)
+        order_stmt = (
+            select(SaleOrder)
+            .options(selectinload(SaleOrder.items))
+            .where(SaleOrder.id == order_id, SaleOrder.deleted_at.is_(None))
+        )
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            order_stmt = order_stmt.with_for_update()
+        order = (await self.session.execute(order_stmt)).scalars().first()
         if not order:
             raise NotFoundException(f"Sale order {order_id} not found.")
 
@@ -1060,7 +1094,14 @@ class SaleService:
         Creates an official outward Stock Movement (OUT-YYYY-XXXX), validates stock availability,
         decreases warehouse stock balances, and sets order status to 'dispatched'.
         """
-        order = await self.repo.get_by_id(order_id)
+        order_stmt = (
+            select(SaleOrder)
+            .options(selectinload(SaleOrder.items))
+            .where(SaleOrder.id == order_id, SaleOrder.deleted_at.is_(None))
+        )
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            order_stmt = order_stmt.with_for_update()
+        order = (await self.session.execute(order_stmt)).scalars().first()
         if not order:
             raise NotFoundException(f"Sale order {order_id} not found.")
 

@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.audit.dependencies import get_audit_service
+from app.auth.dependencies import get_current_user
 from app.core.exception_handlers import register_exception_handlers
 from app.database.base import Base
 from app.organizations.dependencies import get_organization_service
@@ -81,7 +82,12 @@ async def test_logo_upload_replace_and_remove_lifecycle():
 
         service = OrganizationService(repo, _DummyCache())  # type: ignore[arg-type]
         audit_service = SimpleNamespace(record=AsyncMock())
-        actor = SimpleNamespace(id=uuid.uuid4(), username="admin")
+        actor = SimpleNamespace(
+            id=uuid.uuid4(),
+            username="admin",
+            is_super_admin=True,
+            permissions={"organization.manage", "*"},
+        )
 
         app = FastAPI()
 
@@ -94,7 +100,8 @@ async def test_logo_upload_replace_and_remove_lifecycle():
         app.include_router(org_router, prefix="/api/v1")
         app.dependency_overrides[get_organization_service] = lambda: service
         app.dependency_overrides[get_audit_service] = lambda: audit_service
-        for route in app.routes:
+        app.dependency_overrides[get_current_user] = lambda: actor
+        for route in list(app.routes) + list(org_router.routes):
             dependant = getattr(route, "dependant", None)
             if dependant:
                 for dep in getattr(dependant, "dependencies", []):

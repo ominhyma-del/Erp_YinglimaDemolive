@@ -250,3 +250,17 @@ When touching this module, always verify the following:
    - **Supabase Storage Bucket & Policy Provisioning (`ensure_supabase_purchase_bills_bucket`)**: Guarantees that the `'purchase-bills'` bucket (`public = true`) and the `allow_public_purchase_bills_all` RLS policy on `storage.objects` exist in Supabase PostgreSQL before uploading any bill document.
    - **Opaque Secret Key & Filename Sanitization (`common/storage.py`)**: Supports both `sb_secret_...` opaque Supabase keys and `eyJ...` JWT keys via `_get_auth_header_variants`, and sanitizes filenames (`sanitize_filename`) so spaces or special characters in PDF filenames never fail with `HTTP 400 InvalidKey`.
    - **Immediate Upload & Edit Persistence (`LocalPurchaseForm.tsx`)**: Selecting a file in **Bill Document File (`Choose File`)** immediately uploads it to `POST /api/v1/purchases/local/upload-bill` (Supabase Storage `purchase-bills` bucket), displays a green `📄 View / Download Bill` button + filename indicator (`✓ Attached in Supabase Storage: <filename>`), and in Edit mode immediately persists `bill_file_url` to the purchase record and cache so reopening Edit always shows the saved Invoice PDF.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Bill Upload RBAC, Validation & Private Bucket (`AUD-040` — `purchases/local/routes.py`, `purchases/local/service.py`, `common/storage.py`):**
+  - Restricted `POST /api/v1/purchases/local/upload-bill` to write permissions (`local_purchase.create` / `local_purchase.update`, removing read-only `local_purchase.view`).
+  - Applied strict extension, size, and magic-byte validation (blocking SVG/HTML XSS).
+  - Stopped forcing the `purchase-bills` Supabase bucket to `public=true`; bills stay private and are accessed via signed URLs.
+- **Inward Status Integrity & Concurrency (`AUD-045` — `purchases/local/service.py`):**
+  - Blocked spoofing `Inwarded` status during create or `PUT` updates.
+  - Blocked deleting Local Purchases already in `Inwarded` status.
+  - Added dialect-safe row locking on `inward_purchase()` to prevent concurrent double-inwarding.

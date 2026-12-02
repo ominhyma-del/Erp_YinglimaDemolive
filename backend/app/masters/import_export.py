@@ -32,6 +32,17 @@ from sqlalchemy import inspect as sa_inspect
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException
 
+MAX_IMPORT_BYTES = 20 * 1024 * 1024  # 20 MB cap on CSV/XLSX imports
+MAX_IMPORT_ROWS = 10_000  # 10k row cap per import file to avoid OOM / worker starvation
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def neutralize_spreadsheet_cell(value: Any) -> Any:
+    """Prefix formula-triggering string cells with a single quote to prevent CSV/XLSX formula injection (AUD-048)."""
+    if isinstance(value, str) and value and value[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
 
 def model_to_dict(instance: Any) -> dict[str, Any]:
     """
@@ -161,33 +172,47 @@ def _read_csv_rows(raw_bytes: bytes) -> list[dict[str, str]]:
     """Parse CSV bytes into a list of header->value dict rows."""
     text = raw_bytes.decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(text))
-    return [dict(row) for row in reader]
+    rows: list[dict[str, str]] = []
+    for row in reader:
+        if len(rows) >= MAX_IMPORT_ROWS:
+            raise BadRequestException(f"Import exceeds the maximum allowed {MAX_IMPORT_ROWS} rows per file.")
+        rows.append(dict(row))
+    return rows
 
 
 def _read_excel_rows(raw_bytes: bytes) -> list[dict[str, str]]:
     """Parse the first worksheet of an .xlsx workbook into header->value dict rows."""
     workbook = load_workbook(filename=io.BytesIO(raw_bytes), read_only=True, data_only=True)
-    sheet = workbook.active
-    if sheet is None:
-        sheet = workbook.worksheets[0] if workbook.worksheets else None
-    if sheet is None:
-        return []
-    rows_iter = sheet.iter_rows(values_only=True)
     try:
-        header = [str(h).strip() if h is not None else "" for h in next(rows_iter)]
-    except StopIteration:
-        return []
-    rows: list[dict[str, str]] = []
-    for raw_row in rows_iter:
-        if raw_row is None or all(v is None for v in raw_row):
-            continue
-        row = {header[i]: ("" if raw_row[i] is None else str(raw_row[i])) for i in range(len(header)) if i < len(raw_row)}
-        rows.append(row)
-    return rows
+        sheet = workbook.active
+        if sheet is None:
+            sheet = workbook.worksheets[0] if workbook.worksheets else None
+        if sheet is None:
+            return []
+        rows_iter = sheet.iter_rows(values_only=True)
+        try:
+            header = [str(h).strip() if h is not None else "" for h in next(rows_iter)]
+        except StopIteration:
+            return []
+        rows: list[dict[str, str]] = []
+        for raw_row in rows_iter:
+            if raw_row is None or all(v is None for v in raw_row):
+                continue
+            if len(rows) >= MAX_IMPORT_ROWS:
+                raise BadRequestException(f"Import exceeds the maximum allowed {MAX_IMPORT_ROWS} rows per file.")
+            row = {header[i]: ("" if raw_row[i] is None else str(raw_row[i])) for i in range(len(header)) if i < len(raw_row)}
+            rows.append(row)
+        return rows
+    finally:
+        workbook.close()
 
 
 def parse_rows_from_file(filename: str, raw_bytes: bytes) -> list[dict[str, str]]:
     """Parse an uploaded CSV or XLSX file into a list of header->value dict rows."""
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        raise BadRequestException(
+            f"Import file exceeds the maximum allowed size ({MAX_IMPORT_BYTES // (1024 * 1024)} MB)."
+        )
     lower = filename.lower()
     if lower.endswith(".csv"):
         return _read_csv_rows(raw_bytes)
@@ -301,7 +326,12 @@ def build_csv_export(headers: list[str], rows: list[dict[str, Any]]) -> bytes:
     writer = csv.DictWriter(buffer, fieldnames=headers, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow({h: ("" if row.get(h) is None else row.get(h)) for h in headers})
+        writer.writerow(
+            {
+                h: ("" if row.get(h) is None else neutralize_spreadsheet_cell(row.get(h)))
+                for h in headers
+            }
+        )
     return buffer.getvalue().encode("utf-8-sig")
 
 
@@ -315,7 +345,7 @@ def build_excel_export(headers: list[str], rows: list[dict[str, Any]], *, sheet_
         sheet.title = sheet_title[:31]  # Excel sheet-title length limit
     sheet.append(headers)
     for row in rows:
-        sheet.append([row.get(h) for h in headers])
+        sheet.append([neutralize_spreadsheet_cell(row.get(h)) for h in headers])
     buffer = io.BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()

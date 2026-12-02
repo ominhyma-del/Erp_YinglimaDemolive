@@ -266,12 +266,16 @@ async def upload_consignment_document(
     current_user: CurrentUser = Depends(require_permission("consignment_overview.gallery.upload")),
     service: FinanceService = Depends(get_service),
 ):
+    from app.common.storage import DOCUMENT_EXTENSIONS, validate_file_upload
+
     file_bytes = await file.read()
+    filename = file.filename or f"{slot_key}.pdf"
+    validate_file_upload(filename, file_bytes, allowed_extensions=DOCUMENT_EXTENSIONS, max_size=25 * 1024 * 1024)
     slot = await service.upload_consignment_document(
         consignment_key=key,
         slot_key=slot_key,
         file_bytes=file_bytes,
-        filename=file.filename or f"{slot_key}.pdf",
+        filename=filename,
         content_type=file.content_type,
         user_id=current_user.id,
         user_name=getattr(current_user, "full_name", None) or getattr(current_user, "email", None),

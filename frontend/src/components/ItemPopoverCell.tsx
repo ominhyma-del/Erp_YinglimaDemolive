@@ -8,6 +8,8 @@ export interface ItemPopoverCellProps {
   itemIcon?: string;
   title?: string;
   maxWidth?: string;
+  maxLines?: number;
+  showSinglePopover?: boolean;
   emptyText?: string;
   badgeIcon?: string;
   badgeColor?: "blue" | "emerald" | "amber" | "purple";
@@ -27,6 +29,8 @@ export function ItemPopoverCell({
   itemIcon,
   title,
   maxWidth = "130px",
+  maxLines = 1,
+  showSinglePopover = false,
   emptyText = "—",
   badgeIcon = "📍",
   badgeColor = "blue",
@@ -145,26 +149,170 @@ export function ItemPopoverCell({
 
   const first = cleanItems[0];
   const remaining = cleanItems.length - 1;
+  const isMultiLine = maxLines > 1;
+
+  const textClampStyle: React.CSSProperties = isMultiLine
+    ? {
+      display: "-webkit-box",
+      WebkitLineClamp: maxLines,
+      WebkitBoxOrient: "vertical",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "normal",
+      wordBreak: "break-word",
+      lineHeight: 1.35,
+    }
+    : {
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    };
+
+  const renderPopoverPortal = () =>
+    isOpen &&
+    coords &&
+    createPortal(
+      <div
+        ref={popoverRef}
+        style={{
+          position: "fixed",
+          top: coords.openUpward ? "auto" : `${coords.top}px`,
+          bottom: coords.openUpward ? `${coords.bottom}px` : "auto",
+          left: `${coords.left}px`,
+          background: "#ffffff",
+          border: "1px solid #cbd5e1",
+          borderRadius: "8px",
+          boxShadow: "0 16px 36px -4px rgba(0, 0, 0, 0.22), 0 8px 16px -4px rgba(0, 0, 0, 0.12)",
+          padding: "10px 12px",
+          minWidth: "230px",
+          maxWidth: "360px",
+          maxHeight: "250px",
+          overflowY: "auto",
+          zIndex: 9999999,
+          textAlign: "left",
+          animation: "fadeIn 0.12s ease-out",
+        }}
+        onMouseEnter={() => {
+          if (closeTimeoutRef.current) {
+            clearTimeout(closeTimeoutRef.current);
+            closeTimeoutRef.current = null;
+          }
+        }}
+        onMouseLeave={handleMouseLeave}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            fontSize: "11.5px",
+            fontWeight: 700,
+            color: "#334155",
+            marginBottom: "8px",
+            borderBottom: "1px solid #f1f5f9",
+            paddingBottom: "5px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <span>
+            {title || "Selected Items"} ({cleanPopoverItems.length})
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsOpen(false);
+            }}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "#94a3b8",
+              fontSize: "13px",
+              cursor: "pointer",
+              padding: "0 4px",
+              lineHeight: 1,
+            }}
+            title="Close"
+          >
+            ✕
+          </button>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+          {cleanPopoverItems.map((itemText, i) => (
+            <div
+              key={i}
+              style={{
+                fontSize: "12px",
+                color: "#1e293b",
+                fontWeight: 500,
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "5px 8px",
+                borderRadius: "4px",
+                background: "#f8fafc",
+              }}
+            >
+              <span style={{ color: "#3b82f6", fontSize: "12px" }}>
+                {itemIcon || icon || "•"}
+              </span>
+              <span style={{ wordBreak: "break-word" }}>{itemText}</span>
+            </div>
+          ))}
+        </div>
+      </div>,
+      document.body
+    );
 
   if (cleanItems.length === 1) {
-    return (
-      <span
-        className="cell-truncate"
-        title={first}
-        style={{
-          maxWidth: "180px",
-          color: "#1e293b",
-          fontSize: "13px",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "4px",
-        }}
-      >
-        {icon && <span style={{ flexShrink: 0 }}>{icon}</span>}
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {first}
+    const singleMaxWidth = maxWidth === "130px" ? "180px" : maxWidth;
+    const enableSinglePopover = showSinglePopover && first.length > 26;
+
+    if (!enableSinglePopover) {
+      return (
+        <span
+          className={isMultiLine ? undefined : "cell-truncate"}
+          title={first}
+          style={{
+            maxWidth: singleMaxWidth,
+            color: "#1e293b",
+            fontSize: "13px",
+            display: "inline-flex",
+            alignItems: isMultiLine ? "flex-start" : "center",
+            gap: "4px",
+          }}
+        >
+          {icon && <span style={{ flexShrink: 0 }}>{icon}</span>}
+          <span style={textClampStyle}>{first}</span>
         </span>
-      </span>
+      );
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        style={{ position: "relative", display: "inline-flex", alignItems: isMultiLine ? "flex-start" : "center" }}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+      >
+        <span
+          onClick={handleToggleClick}
+          className={isMultiLine ? undefined : "cell-truncate"}
+          style={{
+            maxWidth: singleMaxWidth,
+            color: "#1e293b",
+            fontSize: "13px",
+            display: "inline-flex",
+            alignItems: isMultiLine ? "flex-start" : "center",
+            gap: "4px",
+            cursor: "pointer",
+          }}
+        >
+          {icon && <span style={{ flexShrink: 0 }}>{icon}</span>}
+          <span style={textClampStyle}>{first}</span>
+        </span>
+        {renderPopoverPortal()}
+      </div>
     );
   }
 
@@ -186,22 +334,20 @@ export function ItemPopoverCell({
     >
       <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
         <span
-          className="cell-truncate"
+          className={isMultiLine ? undefined : "cell-truncate"}
           title={first}
           style={{
             maxWidth,
             color: "#1e293b",
             fontSize: "13px",
             display: "inline-flex",
-            alignItems: "center",
+            alignItems: isMultiLine ? "flex-start" : "center",
             gap: "4px",
             overflow: "hidden",
           }}
         >
           {icon && <span style={{ flexShrink: 0 }}>{icon}</span>}
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {first}
-          </span>
+          <span style={textClampStyle}>{first}</span>
         </span>
         <button
           type="button"
@@ -226,105 +372,12 @@ export function ItemPopoverCell({
           }}
           title="Click or hover to view all"
         >
-          <span>{badgeIcon}</span>
+          {badgeIcon ? <span>{badgeIcon}</span> : null}
           <span>+{remaining}</span>
         </button>
       </div>
 
-      {isOpen &&
-        coords &&
-        createPortal(
-          <div
-            ref={popoverRef}
-            style={{
-              position: "fixed",
-              top: coords.openUpward ? "auto" : `${coords.top}px`,
-              bottom: coords.openUpward ? `${coords.bottom}px` : "auto",
-              left: `${coords.left}px`,
-              background: "#ffffff",
-              border: "1px solid #cbd5e1",
-              borderRadius: "8px",
-              boxShadow: "0 16px 36px -4px rgba(0, 0, 0, 0.22), 0 8px 16px -4px rgba(0, 0, 0, 0.12)",
-              padding: "10px 12px",
-              minWidth: "230px",
-              maxWidth: "360px",
-              maxHeight: "250px",
-              overflowY: "auto",
-              zIndex: 9999999,
-              textAlign: "left",
-              animation: "fadeIn 0.12s ease-out",
-            }}
-            onMouseEnter={() => {
-              if (closeTimeoutRef.current) {
-                clearTimeout(closeTimeoutRef.current);
-                closeTimeoutRef.current = null;
-              }
-            }}
-            onMouseLeave={handleMouseLeave}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              style={{
-                fontSize: "11.5px",
-                fontWeight: 700,
-                color: "#334155",
-                marginBottom: "8px",
-                borderBottom: "1px solid #f1f5f9",
-                paddingBottom: "5px",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <span>
-                {title || "Selected Items"} ({cleanPopoverItems.length})
-              </span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setIsOpen(false);
-                }}
-                style={{
-                  background: "transparent",
-                  border: "none",
-                  color: "#94a3b8",
-                  fontSize: "13px",
-                  cursor: "pointer",
-                  padding: "0 4px",
-                  lineHeight: 1,
-                }}
-                title="Close"
-              >
-                ✕
-              </button>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-              {cleanPopoverItems.map((itemText, i) => (
-                <div
-                  key={i}
-                  style={{
-                    fontSize: "12px",
-                    color: "#1e293b",
-                    fontWeight: 500,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    padding: "5px 8px",
-                    borderRadius: "4px",
-                    background: "#f8fafc",
-                  }}
-                >
-                  <span style={{ color: "#3b82f6", fontSize: "12px" }}>
-                    {itemIcon || icon || "•"}
-                  </span>
-                  <span style={{ wordBreak: "break-word" }}>{itemText}</span>
-                </div>
-              ))}
-            </div>
-          </div>,
-          document.body
-        )}
+      {renderPopoverPortal()}
     </div>
   );
 }
@@ -335,6 +388,7 @@ export interface TextPopoverCellProps {
   title?: string;
   icon?: string;
   maxWidth?: string;
+  maxLines?: number;
   emptyText?: string;
 }
 
@@ -344,6 +398,7 @@ export function TextPopoverCell({
   title = "Details",
   icon = "📍",
   maxWidth = "150px",
+  maxLines = 1,
   emptyText = "—",
 }: TextPopoverCellProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -452,6 +507,7 @@ export function TextPopoverCell({
   }
 
   const cleanText = text.trim();
+  const isMultiLine = maxLines > 1;
 
   if (cleanText.length <= maxLen) {
     return (
@@ -459,7 +515,11 @@ export function TextPopoverCell({
         style={{
           color: "#1e293b",
           fontSize: "13px",
-          whiteSpace: "nowrap",
+          maxWidth: isMultiLine ? maxWidth : undefined,
+          whiteSpace: isMultiLine ? "normal" : "nowrap",
+          wordBreak: isMultiLine ? "break-word" : undefined,
+          lineHeight: isMultiLine ? 1.35 : undefined,
+          display: isMultiLine ? "inline-block" : undefined,
         }}
       >
         {cleanText}
@@ -478,19 +538,35 @@ export function TextPopoverCell({
     >
       <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
         <span
-          className="cell-truncate"
+          className={isMultiLine ? undefined : "cell-truncate"}
           title={cleanText}
-          style={{
-            maxWidth,
-            color: "#1e293b",
-            fontSize: "13px",
-            display: "inline-block",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
+          style={
+            isMultiLine
+              ? {
+                maxWidth,
+                color: "#1e293b",
+                fontSize: "13px",
+                display: "-webkit-box",
+                WebkitLineClamp: maxLines,
+                WebkitBoxOrient: "vertical",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "normal",
+                wordBreak: "break-word",
+                lineHeight: 1.35,
+              }
+              : {
+                maxWidth,
+                color: "#1e293b",
+                fontSize: "13px",
+                display: "inline-block",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }
+          }
         >
-          {truncated}
+          {isMultiLine ? cleanText : truncated}
         </span>
         <button
           type="button"

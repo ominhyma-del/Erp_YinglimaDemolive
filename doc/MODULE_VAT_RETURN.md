@@ -110,3 +110,12 @@ All endpoints are mounted under `/api/v1/finance/vat-returns`:
 
 
 - **Split-Screen / Narrow-Viewport Table Scroll (`VatReturn.tsx`)**: Table 1 uses `overflowX: "auto"` and `minWidth: 1080` so columns never overlap when viewing side-by-side windows, while remaining full-width with no scrollbar on desktop.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **VAT Receipt Overpayment Guard & DDL Hygiene (`AUD-044` — `finance/service.py`):**
+  - Enforced remaining-balance overpayment validation on VAT receipt creation so cumulative VAT receipts cannot exceed the receivable VAT amount.
+  - Guarded `_ensure_vat_return_tables()` behind a one-time process flag and skipped raw PostgreSQL DDL on SQLite test engines.

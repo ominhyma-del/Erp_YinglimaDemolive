@@ -203,3 +203,16 @@ When changing a cell's status tag (e.g. from Blue to Red Requirement), rapid dou
   - Clicking the `✎` icon (or the displayed Stuffing Date badge) on any consignment column header (e.g., `MUM 48`, `MUM 49`, `MUM 50`) opens the **Stuffing Date** popover with a native calendar date picker (`Pick Stuffing Date`), a text/note input (`Or Type Date / Stuffing Note`), and a one-click `Clear` button.
 - **Visible Header Badge (`ColumnHeader`):**
   - Whenever a Stuffing Date or note is saved on a consignment column (`column.description`), it is visibly displayed directly inside the column header below the column title (e.g., `MUM 49` with a blue date badge `25/10/2026` underneath).
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Live WebSocket RBAC & Token Hygiene (`AUD-039` — `planning/routes.py`, `planning/ws_manager.py`, `frontend/src/pages/Planning.tsx`):**
+  - Enforced `planning.view` (or `is_super_admin`) before registering live WebSocket subscribers, closing unauthorized sockets with code `4403`.
+  - Upgraded `Planning.tsx` and `/api/v1/planning/sheets/{id}/live` to first-frame `{"action": "auth", "token": ...}` authentication so Bearer JWTs are no longer exposed in WebSocket URL query strings or access logs.
+- **Pre-Mount Route Guard (`AUD-043` — `frontend/src/App.tsx`):**
+  - Wrapped `/planning` in `<RouteGuard permission="planning.view">` so unauthorized users immediately see `/403` without mounting the grid or firing unauthorized REST/WS requests.
+- **Single-Line Stuffing Date Badge (`AUD-050a` — `frontend/src/pages/Planning.tsx`):**
+  - Applied `whiteSpace: "nowrap"`, `overflow: "hidden"`, `textOverflow: "ellipsis"` on column Stuffing Date pills so dates like `14.05.2026` no longer wrap mid-year.

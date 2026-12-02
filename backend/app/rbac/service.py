@@ -386,15 +386,58 @@ class RBACService:
     async def list_user_permissions(self, user_id: uuid.UUID) -> list[UserPermission]:
         return await self.user_permission_repository.list_for_user(user_id)
 
+    async def _assert_not_super_admin_target(self, user_id: uuid.UUID, actor_is_super_admin: bool) -> None:
+        if actor_is_super_admin:
+            return
+        from app.core.exceptions import ForbiddenException
+        breakdown = await self.role_repository.get_effective_permissions_breakdown_for_user(user_id)
+        role_names = {
+            str(r.get("name", "")).strip().lower()
+            for r in (breakdown.get("roles") or [])
+            if isinstance(r, dict)
+        }
+        if "super_admin" in role_names:
+            raise ForbiddenException("Only a Super Admin can modify permissions for a Super Admin account.")
+
     async def assign_user_permission(
-        self, user_id: uuid.UUID, permission_id: uuid.UUID, is_granted: bool = True, granted_by: uuid.UUID | None = None
+        self,
+        user_id: uuid.UUID,
+        permission_id: uuid.UUID,
+        is_granted: bool = True,
+        granted_by: uuid.UUID | None = None,
+        *,
+        actor_is_super_admin: bool = True,
+        actor_permissions: set[str] | None = None,
     ) -> UserPermission:
-        await self.get_permission_or_raise(permission_id)
+        from app.core.exceptions import ForbiddenException
+
+        perm = await self.get_permission_or_raise(permission_id)
+        if not actor_is_super_admin:
+            if granted_by and user_id == granted_by:
+                raise ForbiddenException("You cannot modify your own direct permission overrides.")
+            await self._assert_not_super_admin_target(user_id, actor_is_super_admin=False)
+            if is_granted and actor_permissions is not None and "*" not in actor_permissions and perm.code not in actor_permissions:
+                raise ForbiddenException(
+                    f"Cannot grant permission '{perm.code}' that you do not hold yourself."
+                )
         link = await self.user_permission_repository.add_permission(user_id, permission_id, is_granted, granted_by)
         await self.invalidate_user_permissions_cache(user_id)
         return link
 
-    async def remove_user_permission(self, user_id: uuid.UUID, permission_id: uuid.UUID) -> None:
+    async def remove_user_permission(
+        self,
+        user_id: uuid.UUID,
+        permission_id: uuid.UUID,
+        *,
+        actor_id: uuid.UUID | None = None,
+        actor_is_super_admin: bool = True,
+    ) -> None:
+        from app.core.exceptions import ForbiddenException
+
+        if not actor_is_super_admin:
+            if actor_id and user_id == actor_id:
+                raise ForbiddenException("You cannot modify your own direct permission overrides.")
+            await self._assert_not_super_admin_target(user_id, actor_is_super_admin=False)
         removed = await self.user_permission_repository.remove_permission(user_id, permission_id)
         if not removed:
             raise NotFoundException("The user does not have that permission override.")
@@ -405,10 +448,29 @@ class RBACService:
         user_id: uuid.UUID,
         overrides: list[tuple[uuid.UUID, bool]],
         granted_by: uuid.UUID | None = None,
+        *,
+        actor_is_super_admin: bool = True,
+        actor_permissions: set[str] | None = None,
     ) -> int:
         """Replace all direct permission overrides for a user with the provided list."""
-        for perm_id, _ in overrides:
-            await self.get_permission_or_raise(perm_id)
+        from app.core.exceptions import ForbiddenException
+
+        if not actor_is_super_admin:
+            if granted_by and user_id == granted_by:
+                raise ForbiddenException("You cannot modify your own direct permission overrides.")
+            await self._assert_not_super_admin_target(user_id, actor_is_super_admin=False)
+        for perm_id, is_granted in overrides:
+            perm = await self.get_permission_or_raise(perm_id)
+            if (
+                not actor_is_super_admin
+                and is_granted
+                and actor_permissions is not None
+                and "*" not in actor_permissions
+                and perm.code not in actor_permissions
+            ):
+                raise ForbiddenException(
+                    f"Cannot grant permission '{perm.code}' that you do not hold yourself."
+                )
         await self.user_permission_repository.set_user_permissions_bulk(
             user_id, overrides=overrides, granted_by=granted_by
         )
@@ -428,23 +490,46 @@ class RBACService:
         target_type: str,
         target_id: uuid.UUID,
         cloned_by: uuid.UUID | None = None,
+        actor_is_super_admin: bool = True,
+        actor_permissions: set[str] | None = None,
     ) -> int:
         """Clone all permission links from a source entity (role, user) to a target entity."""
+        from app.core.exceptions import ForbiddenException
+
         source_perm_ids: list[uuid.UUID] = []
         if source_type == "role":
             role = await self.role_repository.get_with_permissions(source_id)
             if not role:
                 raise NotFoundException("Source role not found.")
+            if not actor_is_super_admin and (role.name or "").strip().lower() == "super_admin":
+                raise ForbiddenException("Only a Super Admin can clone from the Super Admin role.")
             source_perm_ids = [link.permission_id for link in role.permission_links]
         elif source_type == "user":
+            if not actor_is_super_admin:
+                await self._assert_not_super_admin_target(source_id, actor_is_super_admin=False)
             links = await self.user_permission_repository.list_for_user(source_id)
             source_perm_ids = [link.permission_id for link in links if link.is_granted]
         else:
             raise ConflictException("Invalid source_type. Expected: 'role' or 'user'.")
 
+        if not actor_is_super_admin:
+            if target_type == "user" and cloned_by and target_id == cloned_by:
+                raise ForbiddenException("You cannot clone permissions onto your own account.")
+            if target_type == "user":
+                await self._assert_not_super_admin_target(target_id, actor_is_super_admin=False)
+            if actor_permissions is not None and "*" not in actor_permissions:
+                for perm_id in source_perm_ids:
+                    perm = await self.permission_repository.get_by_id(perm_id)
+                    if perm and perm.code not in actor_permissions:
+                        raise ForbiddenException(
+                            f"Cannot clone permission '{perm.code}' that you do not hold yourself."
+                        )
+
         cloned_count = 0
         if target_type == "role":
             role = await self.get_role_or_raise(target_id)
+            if not actor_is_super_admin and (role.name or "").strip().lower() == "super_admin":
+                raise ForbiddenException("Only a Super Admin can modify the Super Admin role.")
             for perm_id in source_perm_ids:
                 perm = await self.permission_repository.get_by_id(perm_id)
                 if perm:

@@ -34,18 +34,24 @@ class StockMovementRepository:
         return result.scalars().first()
 
     async def get_next_movement_no(self, movement_type: str) -> str:
-        """Generate formatted serial number, e.g. INW-2026-0001 or OUT-2026-0001."""
+        """Generate collision-safe serial number, e.g. INW-2026-0001 or OUT-2026-0001 (AUD-045)."""
         prefix = "INW" if movement_type == "inward" else "OUT"
         current_year = date.today().year
+        pattern = f"{prefix}-{current_year}-"
 
-        stmt = select(func.count(StockMovement.id)).where(
-            StockMovement.movement_type == movement_type,
-            func.extract("year", StockMovement.movement_date) == current_year,
+        stmt = select(StockMovement.movement_no).where(
+            StockMovement.movement_no.like(f"{pattern}%")
         )
-        result = await self.session.execute(stmt)
-        count = result.scalar_one() or 0
-        seq = count + 1
-        return f"{prefix}-{current_year}-{seq:04d}"
+        existing_nos = (await self.session.execute(stmt)).scalars().all()
+        max_seq = 0
+        for no in existing_nos:
+            try:
+                seq = int(str(no).rsplit("-", 1)[-1])
+                if seq > max_seq:
+                    max_seq = seq
+            except (ValueError, TypeError):
+                pass
+        return f"{pattern}{max_seq + 1:04d}"
 
     async def list_movements(
         self,

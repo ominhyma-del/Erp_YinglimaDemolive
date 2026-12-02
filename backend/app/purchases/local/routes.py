@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.service import CurrentUser
-from app.rbac.dependencies import require_permission
+from app.rbac.dependencies import require_any_permission, require_permission
 from app.core.logging import get_logger
 from app.core.responses import build_success_response
 from app.database.session import get_db_session
@@ -177,16 +177,19 @@ async def upload_bill(
     request: Request,
     file: UploadFile = File(...),
     service: LocalPurchaseService = Depends(get_service),
-    _current_user: CurrentUser = Depends(require_permission('local_purchase.view')),
+    _current_user: CurrentUser = Depends(require_any_permission("local_purchase.create", "local_purchase.update")),
 ) -> dict:
     file_bytes = await file.read()
     filename = file.filename or "uploaded_bill.pdf"
     from app.common.storage import (
+        DOCUMENT_EXTENSIONS,
         guess_content_type,
         sanitize_filename,
         save_uploaded_file,
+        validate_file_upload,
     )
 
+    validate_file_upload(filename, file_bytes, allowed_extensions=DOCUMENT_EXTENSIONS, max_size=20 * 1024 * 1024)
     await service.ensure_supabase_purchase_bills_bucket()
     clean_name = sanitize_filename(filename)
     url, _ = await save_uploaded_file(

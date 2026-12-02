@@ -331,6 +331,7 @@ svg {
   flex: 1;
   margin-left: var(--sidebar-width);
   min-width: 0;
+  max-width: calc(100vw - var(--sidebar-width));
   display: flex;
   flex-direction: column;
 }
@@ -480,6 +481,8 @@ svg {
   padding: var(--space-4);
   margin-bottom: 12px;
   box-shadow: var(--shadow-card);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card-header {
@@ -1839,6 +1842,7 @@ td .cell-secondary {
 
 .app-shell.sidebar-collapsed .main-column {
   margin-left: 72px;
+  max-width: calc(100vw - 72px);
 }
 
 /* Responsive: collapse sidebar on narrow viewports */

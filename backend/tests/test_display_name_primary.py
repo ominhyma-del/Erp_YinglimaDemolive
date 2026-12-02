@@ -160,7 +160,7 @@ async def test_login_profile_and_patch_preserve_username_and_sync_display_name(
 
 
 async def test_internal_provision_updates_display_name_on_existing_user(test_client: AsyncClient):
-    auth_header = {"Authorization": f"Bearer {settings.FEDERATION_SERVICE_CREDENTIAL}"}
+    auth_header = {"Authorization": f"Bearer {settings.get_outbound_service_credential()}"}
 
     prov1 = await test_client.post(
         "/api/v1/internal/users/provision",

@@ -160,3 +160,11 @@ The buyer list search bar (`placeholder="Search company, country, contact, city,
 4. **Contacts & Roster:**
    - Queries `BuyerContact.person_name`, `designation`, `email`, and phone numbers.
 
+---
+
+## 10. Buyers Table — `Category & Sub-Category` 2-Line Wrap, Bold `↳` Arrow & Hover Popover (`Buyers.tsx`, `ItemPopoverCell.tsx`)
+
+1. **Wider Column Allocation:** `Category & Sub-Category` (`colIdx === 4`) uses `{ width: "260px", minWidth: "230px", maxWidth: "300px" }` so long category and sub-category names display cleanly alongside their icons (`🏷️`, `📁`, `📍`).
+2. **2-Line Wrapping (`maxLines={2}`) & Single-Item Popover:** Both Categories (`maxWidth="215px"`) and Sub-Categories (`maxWidth="200px"`) wrap up to 2 lines (`-webkit-line-clamp: 2`) and enable `showSinglePopover={true}` so extra-long single items still open the styled hover/click popover.
+3. **Bold Hierarchy Arrow (`↳`):** Styled at `fontSize: "13px"`, `fontWeight: 800`, `color: "#475569"` with top alignment (`alignItems: "flex-start"`) for multi-line clarity.
+

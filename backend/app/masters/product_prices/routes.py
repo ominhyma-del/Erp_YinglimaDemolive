@@ -225,7 +225,11 @@ async def import_product_prices(
     service: ProductPriceService = Depends(get_service),
     _current_user: CurrentUser = Depends(require_permission("product_price.import")),
 ) -> dict:
+    from app.common.storage import validate_file_upload
+
     content = await file.read()
+    filename = file.filename or "prices.xlsx"
+    validate_file_upload(filename, content, allowed_extensions={"xlsx", "xls", "csv"}, max_size=15 * 1024 * 1024)
     summary = await service.import_prices(content)
     return build_success_response(
         data=summary.model_dump(),

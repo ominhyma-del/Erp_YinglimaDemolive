@@ -2952,8 +2952,7 @@ export function PlanningPage() {
     // SyntaxError immediately -- so a relative API_BASE is first resolved
     // against window.location before the scheme swap.
     const absoluteApiBase = new URL(`${API_BASE}/planning/sheets/${activeSheetId}/live`, window.location.href).toString();
-    const wsUrl =
-      absoluteApiBase.replace(/^https:/, "wss:").replace(/^http:/, "ws:") + `?token=${encodeURIComponent(token)}`;
+    const wsUrl = absoluteApiBase.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
 
     let socket: WebSocket;
     let cancelled = false;
@@ -2962,6 +2961,13 @@ export function PlanningPage() {
     function connect() {
       socket = new WebSocket(wsUrl);
       wsRef.current = socket;
+      socket.onopen = () => {
+        try {
+          socket.send(JSON.stringify({ action: "auth", token }));
+        } catch {
+          socket.close();
+        }
+      };
       socket.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data);
@@ -5523,8 +5529,9 @@ function ColumnHeader({
                     fontSize: 10.5,
                     fontWeight: 700,
                     lineHeight: 1.25,
-                    whiteSpace: "normal",
-                    wordBreak: "break-word",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
                     textAlign: "center",
                     cursor: canEditDescription ? "pointer" : "default",
                     maxWidth: "100%",

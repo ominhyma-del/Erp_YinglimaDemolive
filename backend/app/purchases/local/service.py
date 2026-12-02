@@ -29,6 +29,7 @@ from openpyxl.utils import get_column_letter
 from pypdf import PdfReader
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import BadRequestException, NotFoundException
 from app.masters.company_list.models import MasterCompany
@@ -82,8 +83,8 @@ class LocalPurchaseService:
                 text(
                     """
                     INSERT INTO storage.buckets (id, name, public, file_size_limit)
-                    VALUES ('purchase-bills', 'purchase-bills', true, 52428800)
-                    ON CONFLICT (id) DO UPDATE SET public = true, file_size_limit = 52428800
+                    VALUES ('purchase-bills', 'purchase-bills', false, 20971520)
+                    ON CONFLICT (id) DO UPDATE SET public = false, file_size_limit = 20971520
                     """
                 )
             )
@@ -260,7 +261,12 @@ class LocalPurchaseService:
             items_total_landing=calc_result["items_total_landing"],
             total_quantity=calc_result["total_quantity"],
             remarks=payload.remarks,
-            status=payload.status or "Pending",
+            # Allow only pre-inward states on create; never allow spoofing 'Inwarded' without a stock movement (AUD-045)
+            status=(
+                payload.status.strip()
+                if payload.status and payload.status.strip().lower() in ("pending", "confirmed")
+                else "Pending"
+            ),
             created_by_id=created_by_id,
             created_by_name=created_by_name,
         )
@@ -346,9 +352,14 @@ class LocalPurchaseService:
         if payload.remarks is not None:
             purchase.remarks = payload.remarks
         if payload.status is not None:
-            if (purchase.status == "Inwarded" or purchase.stock_movement_id is not None) and payload.status != "Inwarded":
+            new_st = payload.status.strip()
+            if (purchase.status == "Inwarded" or purchase.stock_movement_id is not None) and new_st != "Inwarded":
                 raise BadRequestException("Cannot change status of an already inwarded local purchase.")
-            purchase.status = payload.status
+            if new_st.lower() == "inwarded" and purchase.stock_movement_id is None:
+                raise BadRequestException("Use the Inward action to mark a local purchase as Inwarded and record warehouse stock.")
+            if new_st.lower() not in ("pending", "confirmed", "cancelled", "inwarded"):
+                raise BadRequestException(f"Unsupported local purchase status: {payload.status}")
+            purchase.status = new_st
 
         packing = payload.packing_forwarding if payload.packing_forwarding is not None else purchase.packing_forwarding
         transport = payload.transport_expense if payload.transport_expense is not None else purchase.transport_expense
@@ -456,10 +467,16 @@ class LocalPurchaseService:
         return purchase
 
     async def delete_purchase(self, purchase_id: uuid.UUID) -> None:
-        """Soft delete a local purchase."""
+        """Soft delete a local purchase only if it has not been inwarded into warehouse stock (AUD-045)."""
         purchase = await self.repo.get_with_items(purchase_id)
         if not purchase:
             raise NotFoundException(f"Local purchase with id {purchase_id} not found.")
+        if purchase.stock_movement_id is not None or (purchase.status or "").strip().lower() == "inwarded":
+            raise BadRequestException(
+                f"Cannot delete local purchase '{purchase.invoice_no}': it has already been inwarded into stock"
+                + (f" under slip {purchase.stock_movement_number}" if purchase.stock_movement_number else "")
+                + ". Cancel or delete the inward stock movement first."
+            )
         await self.repo.delete(purchase)
 
     async def inward_purchase(
@@ -476,7 +493,16 @@ class LocalPurchaseService:
         from app.stock.schemas import StockMovementCreate, StockMovementItemCreate
         from app.stock.service import StockMovementService
 
-        purchase = await self.get_purchase(purchase_id)
+        lock_stmt = (
+            select(LocalPurchase)
+            .options(selectinload(LocalPurchase.items))
+            .where(LocalPurchase.id == purchase_id, LocalPurchase.deleted_at.is_(None))
+        )
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            lock_stmt = lock_stmt.with_for_update()
+        purchase = (await self.session.execute(lock_stmt)).scalars().first()
+        if not purchase:
+            raise NotFoundException(f"Local purchase with id {purchase_id} not found.")
 
         if purchase.stock_movement_id:
             msg = f"Purchase invoice '{purchase.invoice_no}' has already been inwarded"

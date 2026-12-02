@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import time
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from typing import Any
 
 import httpx
@@ -29,6 +31,16 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 
 logger = logging.getLogger("wecom_service")
+_WECOM_MAX_SKEW_SECONDS = 300
+_WECOM_MAX_NONCES = 2048
+
+
+def _safe_parse_xml(xml_text: str) -> ET.Element:
+    """Reject DTD/ENTITY declarations before parsing XML to prevent XXE/entity expansion."""
+    if not xml_text or "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
+        raise ValueError("Rejected unsafe or malformed XML payload.")
+    return ET.fromstring(xml_text)
+
 
 class WeComService:
     def __init__(
@@ -39,18 +51,25 @@ class WeComService:
         token: str | None = None,
         encoding_aes_key: str | None = None,
     ) -> None:
-        self.corp_id = corp_id or os.getenv("WECOM_CORP_ID", "ww0aafdc97cca27e0a")
-        self.secret = secret or os.getenv("WECOM_SECRET", "8kzaUnGu34Q6aelEYTaVyB9xOH7EX7MSR6tsLpiL9B8")
-        self.agent_id = agent_id or int(os.getenv("WECOM_AGENT_ID", "1000002"))
-        self.token = token or os.getenv("WECOM_TOKEN", "Nr8CIsNe")
-        self.encoding_aes_key = encoding_aes_key or os.getenv("WECOM_ENCODING_AES_KEY", "yoIVWBBr2iRASH0rIyu2H5VjsSVl1LcWAzXgwyAajLc")
+        self.corp_id = corp_id if corp_id is not None else os.getenv("WECOM_CORP_ID", "").strip()
+        self.secret = secret if secret is not None else os.getenv("WECOM_SECRET", "").strip()
+        raw_agent_id = os.getenv("WECOM_AGENT_ID", "0").strip()
+        self.agent_id = agent_id if agent_id is not None else (int(raw_agent_id) if raw_agent_id.isdigit() else 0)
+        self.token = token if token is not None else os.getenv("WECOM_TOKEN", "").strip()
+        self.encoding_aes_key = (
+            encoding_aes_key if encoding_aes_key is not None else os.getenv("WECOM_ENCODING_AES_KEY", "").strip()
+        )
 
         self._cached_token: str | None = None
         self._token_expires_at: float = 0
+        self._seen_nonces: OrderedDict[str, float] = OrderedDict()
 
     def get_access_token(self, force_refresh: bool = False) -> str:
         """Fetch WeCom API access token with automatic in-memory TTL caching."""
         import httpx
+
+        if not self.corp_id or not self.secret:
+            raise RuntimeError("WeCom integration is not configured (WECOM_CORP_ID / WECOM_SECRET missing).")
 
         now = time.time()
         if not force_refresh and self._cached_token and now < (self._token_expires_at - 300):
@@ -183,7 +202,10 @@ class WeComService:
             else:
                 resolved_users.append(u_clean)
 
-        touser_str = "|".join(resolved_users) if resolved_users else "@all"
+        if not resolved_users:
+            logger.warning("Refusing WeCom RFQ dispatch: no valid recipient user ID resolved (never falls back to @all).")
+            return {"errcode": -1, "errmsg": "No valid WeCom recipient resolved."}
+        touser_str = "|".join(resolved_users)
         payload = {
             "touser": touser_str,
             "msgtype": "markdown",
@@ -241,7 +263,10 @@ class WeComService:
             else:
                 resolved_users.append(u_clean)
 
-        touser_str = "|".join(resolved_users) if resolved_users else "@all"
+        if not resolved_users:
+            logger.warning("Refusing WeCom RFQ dispatch: no valid recipient user ID resolved (never falls back to @all).")
+            return {"errcode": -1, "errmsg": "No valid WeCom recipient resolved."}
+        touser_str = "|".join(resolved_users)
         payload = {
             "touser": touser_str,
             "msgtype": "text",
@@ -274,63 +299,91 @@ class WeComService:
     # Cryptographic Handshake & Decryption per WeCom Doc 90556
     # --------------------------------------------------------------------------
 
+    def _validate_timestamp_and_nonce(self, timestamp: str, nonce: str, *, track_nonce: bool = True) -> None:
+        if not timestamp or not nonce:
+            raise ValueError("Missing WeCom timestamp or nonce.")
+        try:
+            ts = int(timestamp)
+        except ValueError as exc:
+            raise ValueError("Invalid WeCom timestamp.") from exc
+        now = time.time()
+        if abs(now - ts) > _WECOM_MAX_SKEW_SECONDS:
+            raise ValueError("WeCom callback timestamp is outside allowed skew window.")
+        if track_nonce:
+            cutoff = now - _WECOM_MAX_SKEW_SECONDS
+            while self._seen_nonces and next(iter(self._seen_nonces.values())) < cutoff:
+                self._seen_nonces.popitem(last=False)
+            replay_key = f"{timestamp}:{nonce}"
+            if replay_key in self._seen_nonces:
+                raise ValueError("Replayed WeCom callback nonce detected.")
+            self._seen_nonces[replay_key] = now
+            while len(self._seen_nonces) > _WECOM_MAX_NONCES:
+                self._seen_nonces.popitem(last=False)
+
+    def _decrypt_payload_bytes(self, encrypted_b64: str) -> str:
+        if not self.encoding_aes_key or not self.corp_id:
+            raise ValueError("WeCom cryptographic configuration is missing.")
+        aes_key = base64.b64decode(self.encoding_aes_key + "=")
+        if len(aes_key) != 32:
+            raise ValueError("Invalid WeCom AES key length.")
+        iv = aes_key[:16]
+        encrypted_bytes = base64.b64decode(encrypted_b64)
+        if not encrypted_bytes or len(encrypted_bytes) % 16 != 0:
+            raise ValueError("Invalid encrypted WeCom payload length.")
+        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv), backend=default_backend())
+        decryptor = cipher.decryptor()
+        decrypted_bytes = decryptor.update(encrypted_bytes) + decryptor.finalize()
+
+        if not decrypted_bytes:
+            raise ValueError("Empty decrypted WeCom payload.")
+        pad_len = decrypted_bytes[-1]
+        if pad_len < 1 or pad_len > 32 or pad_len > len(decrypted_bytes):
+            raise ValueError("Invalid PKCS7 padding in WeCom payload.")
+        if any(b != pad_len for b in decrypted_bytes[-pad_len:]):
+            raise ValueError("Corrupted PKCS7 padding in WeCom payload.")
+        unpadded = decrypted_bytes[:-pad_len]
+
+        if len(unpadded) < 20:
+            raise ValueError("Truncated WeCom plaintext payload.")
+        msg_len = struct.unpack("!I", unpadded[16:20])[0]
+        if 20 + msg_len > len(unpadded):
+            raise ValueError("WeCom message length exceeds decrypted payload.")
+        msg = unpadded[20 : 20 + msg_len].decode("utf-8")
+        receive_id = unpadded[20 + msg_len :].decode("utf-8", errors="strict")
+        if not hmac.compare_digest(receive_id, self.corp_id):
+            raise ValueError("WeCom receiveid does not match configured corp_id.")
+        return msg
+
     def verify_signature(self, msg_signature: str, timestamp: str, nonce: str, echostr_or_data: str) -> bool:
-        """Validate SHA1 signature for incoming WeCom callback."""
-        items = sorted([self.token, timestamp, nonce, echostr_or_data])
+        """Validate SHA1 signature for incoming WeCom callback using constant-time comparison."""
+        if not self.token or not msg_signature:
+            return False
+        items = sorted([self.token, str(timestamp), str(nonce), str(echostr_or_data)])
         raw_str = "".join(items)
         sha1_hash = hashlib.sha1(raw_str.encode("utf-8")).hexdigest()
-        return sha1_hash == msg_signature
+        return hmac.compare_digest(sha1_hash, msg_signature.strip())
 
     def decrypt_echostr(self, msg_signature: str, timestamp: str, nonce: str, echostr: str) -> str:
         """Decrypt the GET verification echostr during WeCom callback setup."""
+        self._validate_timestamp_and_nonce(timestamp, nonce, track_nonce=False)
         if not self.verify_signature(msg_signature, timestamp, nonce, echostr):
             raise ValueError("WeCom URL verification failed: Invalid SHA1 signature")
-
-        aes_key = base64.b64decode(self.encoding_aes_key + "=")
-        iv = aes_key[:16]
-        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv), backend=default_backend())
-        decryptor = cipher.decryptor()
-
-        encrypted_bytes = base64.b64decode(echostr)
-        decrypted_bytes = decryptor.update(encrypted_bytes) + decryptor.finalize()
-
-        # Remove PKCS7 padding
-        pad_len = decrypted_bytes[-1]
-        decrypted_bytes = decrypted_bytes[:-pad_len]
-
-        # Structure: 16-byte random + 4-byte msg_len + msg + receiveid
-        msg_len = struct.unpack("!I", decrypted_bytes[16:20])[0]
-        msg = decrypted_bytes[20 : 20 + msg_len].decode("utf-8")
-        return msg
+        return self._decrypt_payload_bytes(echostr)
 
     def decrypt_message(self, msg_signature: str, timestamp: str, nonce: str, post_data: str) -> dict[str, Any]:
-        """Decrypt incoming XML/JSON payload from WeChat and extract message dictionary."""
-        root = ET.fromstring(post_data)
+        """Decrypt incoming XML payload from WeCom and extract message dictionary."""
+        self._validate_timestamp_and_nonce(timestamp, nonce, track_nonce=True)
+        root = _safe_parse_xml(post_data)
         encrypt_node = root.find("Encrypt")
         if encrypt_node is None or not encrypt_node.text:
             raise ValueError("Missing <Encrypt> node in WeChat webhook payload")
 
-        encrypt_b64 = encrypt_node.text
-
+        encrypt_b64 = encrypt_node.text.strip()
         if not self.verify_signature(msg_signature, timestamp, nonce, encrypt_b64):
             raise ValueError("WeCom message verification failed: Invalid SHA1 signature")
 
-        aes_key = base64.b64decode(self.encoding_aes_key + "=")
-        iv = aes_key[:16]
-        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv), backend=default_backend())
-        decryptor = cipher.decryptor()
-
-        encrypted_bytes = base64.b64decode(encrypt_b64)
-        decrypted_bytes = decryptor.update(encrypted_bytes) + decryptor.finalize()
-
-        pad_len = decrypted_bytes[-1]
-        decrypted_bytes = decrypted_bytes[:-pad_len]
-
-        msg_len = struct.unpack("!I", decrypted_bytes[16:20])[0]
-        msg_xml = decrypted_bytes[20 : 20 + msg_len].decode("utf-8")
-
-        # Parse decrypted inner XML
-        inner_root = ET.fromstring(msg_xml)
+        msg_xml = self._decrypt_payload_bytes(encrypt_b64)
+        inner_root = _safe_parse_xml(msg_xml)
         result: dict[str, Any] = {}
         for child in inner_root:
             result[child.tag] = child.text

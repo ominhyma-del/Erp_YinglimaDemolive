@@ -133,3 +133,30 @@ To prevent shipping delays, customs rejections, or port demurrage when exporting
 
 
 
+
+
+## Master Production Readiness Remediation (2026-11-28)
+- **Signed Inbound Webhook Hardening (`BUG-004`, `inquiries/routes.py`):**
+  - Hardened `POST /api/v1/inquiries/inbound-webhook` with mandatory HMAC-SHA256 verification (`X-Webhook-Signature` / `X-Signature-256` with `hmac.compare_digest`), timestamp tolerance (`X-Webhook-Timestamp`), replay protection (`409 Conflict` via nonce/signature cache), per-client rate limiting (`429 Too Many Requests`), and strict Pydantic payload validation (`422`).
+  - Removed unsafe fallback logic that blindly attached arbitrary inbound payloads to the latest `InquiryItem` or created unverified quotations.
+- **SMTP Secret Scrubbing (`BUG-002`, `core/config.py`, `common/email.py`, `email_inbound_worker.py`):**
+  - Removed all hardcoded Gmail App Password / SMTP credential defaults from source and `.env.defaults`; SMTP credentials load strictly from environment variables, fail safely when unconfigured, and redact credentials from error logs.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Signed Expiring Public RFQ Tokens (`AUD-036` — `inquiries/public_quotes.py`, `inquiries/routes.py`, `inquiries/email_inbound_worker.py`):**
+  - Replaced unsigned `{rfq_hex}_{supplier_hex}` public quote links with HS256-signed expiring JWT tokens (`aud`, `iss`, `exp`, `jti`, `rfq_id`, `supplier_id`).
+  - Public quote endpoints verify `supplier_id` belongs to the RFQ's invited `supplier_ids`, enforce `RFQ.deleted_at IS NULL`, rate-limit submissions, block duplicate submissions (`HTTP 409`), and return generic `HTTP 400` errors without leaking PyJWT internals.
+  - Inbound email/webhook quotation matching resolves `rfq_id` and `supplier_id` strictly from the verified token and no longer falls back to `item.proposed_by` (a user UUID) or an arbitrary first `Supplier` record.
+- **WeCom Integration Hardening (`AUD-051` — `inquiries/wechat_service.py`):**
+  - Removed all 4 hardcoded default WeCom credentials (`WECOM_CORP_ID`, `WECOM_SECRET`, `WECOM_TOKEN`, `WECOM_ENCODING_AES_KEY` now default to `""` and must be injected via environment variables).
+  - Fails closed when no recipient user IDs resolve (removed `@all` company-wide broadcast fallback).
+  - Enforced constant-time `hmac.compare_digest` signature checks, timestamp skew validation, nonce replay protection, strict PKCS7 padding + `receiveid == corp_id` verification, and DTD/entity-safe XML parsing.
+- **Route Ordering & Mailer Origin Controls (`AUD-041`, `AUD-048` — `inquiries/routes.py`):**
+  - Moved `GET /api/v1/inquiries/sample-template` above `GET /api/v1/inquiries/{inquiry_id}` so CSV template download returns `200 text/csv` instead of `422`.
+  - Built outbound RFQ links from trusted `settings.FRONTEND_URL` (ignoring untrusted `Origin` headers) and validated `quote_url` origin and registered supplier recipient emails in manual RFQ sends.
+- **Mutually Exclusive KPI & Tab Filters (`AUD-049` — `frontend/src/pages/Inquiries.tsx`):**
+  - Updated Inquiries KPI buckets and tab filters so `Pending` (proposed only), `Ongoing` (partial only), and `Completed` (fully approved) are mutually exclusive and sum cleanly to `Total Order`.

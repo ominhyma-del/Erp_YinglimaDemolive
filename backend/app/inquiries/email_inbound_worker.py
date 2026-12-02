@@ -1,6 +1,6 @@
 """Automated Inbound Email Quotation Ingestion Worker.
 
-Continuously listens to incoming supplier reply emails via IMAP (om1inhyma@gmail.com),
+Continuously listens to incoming supplier reply emails via IMAP (configured via SMTP_USER/SMTP_PASSWORD env vars),
 extracts quotation details and PDF attachments using Gemini/OpenAI, automatically creates
 Quotation records in the ERP database, and broadcasts real-time WebSocket events to update
 the ERP screen with zero manual clicks.
@@ -469,16 +469,30 @@ class EmailInboundWorker:
             matched_inquiry_id: uuid.UUID | None = None
             target_rfq: RFQ | None = None
 
-            # A) Try RFQ token if present in body/subject
-            token_match = re.search(r"rfq[_-]([a-zA-Z0-9_\-]+)", full_body_text + " " + subject, re.IGNORECASE)
+            # A) Try RFQ token if present in body/subject (supports both /quote/<jwt> and rfq_<token>)
+            combined_text = full_body_text + " " + subject
+            token_match = (
+                re.search(r"/quote/([a-zA-Z0-9_\-\.]+)", combined_text)
+                or re.search(r"rfq[_-]([a-zA-Z0-9_\-\.]+)", combined_text, re.IGNORECASE)
+            )
             if token_match:
                 token_str = token_match.group(1)
                 try:
-                    payload = decode_rfq_token(token_str)
-                    token_item_id = uuid.UUID(payload["inquiry_item_id"])
-                    item_obj = await session.get(InquiryItem, token_item_id)
-                    if item_obj:
-                        matched_inquiry_id = item_obj.inquiry_id
+                    token_payload = decode_rfq_token(token_str)
+                    token_item_id: uuid.UUID | None = None
+                    if token_payload.get("rfq_id"):
+                        rfq_obj = await session.get(RFQ, uuid.UUID(token_payload["rfq_id"]))
+                        if rfq_obj and rfq_obj.deleted_at is None:
+                            target_rfq = rfq_obj
+                            token_item_id = rfq_obj.inquiry_item_id
+                    elif token_payload.get("inquiry_item_id"):
+                        token_item_id = uuid.UUID(token_payload["inquiry_item_id"])
+                    if token_item_id:
+                        item_obj = await session.get(InquiryItem, token_item_id)
+                        if item_obj:
+                            matched_inquiry_id = item_obj.inquiry_id
+                    if not supplier and token_payload.get("supplier_id"):
+                        supplier = await session.get(Supplier, uuid.UUID(token_payload["supplier_id"]))
                 except Exception:
                     pass
 

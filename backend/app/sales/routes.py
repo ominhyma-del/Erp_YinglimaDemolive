@@ -309,7 +309,7 @@ async def delete_sale_order(
 ) -> dict:
     req_id = getattr(request.state, "request_id", "-")
     deleted_by = getattr(current_user, "display_name", None) or getattr(current_user, "full_name", None) or getattr(current_user, "name", None) or getattr(current_user, "username", None) or "Admin"
-    ok = await service.repo.soft_delete(id, deleted_by=deleted_by)
+    ok = await service.delete_order(id, deleted_by=deleted_by)
     if not ok:
         raise NotFoundException(f"Sale order {id} not found.")
     return build_success_response(

@@ -203,3 +203,14 @@ In physical manufacturing, machinery assembly, and trade distribution, negative 
   - Added `total_damaged_qty` to `GET /api/v1/stock/balances` and displayed a dedicated **Damaged Qty** column in the **Current Stock Ledger** table.
 - **300ms Debounced Search (`StockMovements.tsx`)**:
   - Typing in the Stock Movement / Current Stock Ledger search box debounces API requests (`GET /api/v1/stock/movements` and `GET /api/v1/stock/balances`) by 300ms, while Clear (`×`) and `Reset` update immediately.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Movement RBAC, Concurrency & Source Unlinking (`AUD-045` — `stock/routes.py`, `stock/service.py`, `stock/repository.py`):**
+  - Scoped `GET /api/v1/stock/movements` and `/extract/*` endpoints strictly by inward/outward and source PO/SO permissions while honoring `is_super_admin`.
+  - Upgraded `movement_no` generation in `stock/repository.py` to collision-safe max-suffix numbering.
+  - Added PostgreSQL advisory locking around outward balance validation in `stock/service.py` to prevent concurrent negative-stock races.
+  - Added `_unlink_source_document()` when cancelling or deleting a stock movement so linked Local Purchase / Sale Order records clear stale `stock_movement_id` references cleanly.

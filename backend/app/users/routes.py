@@ -446,6 +446,18 @@ async def enforce_central_identity(user_service, user_id: uuid.UUID, payload) ->
         )
 
 
+_SELF_UPDATE_FORBIDDEN_FIELDS = frozenset({
+    "position_id",
+    "manager_id",
+    "employee_code",
+    "employment_type",
+    "employment_status",
+    "date_of_joining",
+    "username",
+    "notes",
+})
+
+
 @router.patch("/{user_id}", summary="Update a user's profile")
 async def update_user(
     user_id: uuid.UUID,
@@ -457,9 +469,23 @@ async def update_user(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """Update a user's non-credential profile fields."""
-    if current_user.id != user_id and "user.action" not in current_user.permissions and not current_user.is_super_admin:
+    can_manage_users = (
+        current_user.is_super_admin
+        or "*" in current_user.permissions
+        or "user.action" in current_user.permissions
+        or "user.update" in current_user.permissions
+    )
+    if current_user.id != user_id and not can_manage_users:
         from app.core.exceptions import ForbiddenException
         raise ForbiddenException("You do not have permission to modify this user account.")
+
+    if current_user.id == user_id and not can_manage_users:
+        forbidden_touched = sorted(payload.model_fields_set & _SELF_UPDATE_FORBIDDEN_FIELDS)
+        if forbidden_touched:
+            from app.core.exceptions import ForbiddenException
+            raise ForbiddenException(
+                f"You do not have permission to modify administrative profile fields: {', '.join(forbidden_touched)}."
+            )
 
     await enforce_central_identity(user_service, user_id, payload)
 

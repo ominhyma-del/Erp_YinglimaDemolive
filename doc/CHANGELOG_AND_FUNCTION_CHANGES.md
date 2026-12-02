@@ -3,6 +3,53 @@
 **System:** Yinglima_ERP (China Procurement)  
 **Scope:** Functional updates, schema changes, UI hardening, and bug fixes.
 
+### 46. Sale Process — Red Warning Highlight & `Not Purchased` Badge for Unpurchased Items (`SaleProcessForm.tsx`) (2026-12-02)
+- **Not Purchased Row & Cell Highlighting (`SaleProcessForm.tsx`):** For any item in **Planned Line Items** where `is_from_local_purchase` is `false` (no Confirmed/Inwarded Local Purchase found; RMB price `0.00`), the row is highlighted in light red (`#fef2f2` with `#fecaca` border), the `UNIT PRICE (RMB) INCLUDING VAT` cell is tinted red (`#fee2e2` / `#fef2f2`), and a red **`Not Purchased`** badge is shown next to the product name.
+- **Header Warning Banner & Edit-Mode Preservation:** Added a red summary warning pill (`⚠️ X Not Locally Purchased`) above the Planned Line Items table and updated `populateFromOrder` to preserve `is_from_local_purchase` (`it.is_from_local_purchase ?? Boolean(Number(it.unit_price_rmb_with_vat) > 0 && it.supplier_name)`), keeping the red warning visible even if an RMB price is manually entered.
+
+### 45. Buyers Table — `Category & Sub-Category` 2-Line Wrap, Bold `↳` Arrow & Hover Popover (`Buyers.tsx`) (2026-12-01)
+- **2-Line Wrapping & Single-Item Popover (`renderChips`):** Extended `renderChips` in `Buyers.tsx` to support `maxLines` and `showSinglePopover`, widened `Category & Sub-Category` (`colIdx === 4`) to `width: 260px` (`minWidth: 230px`, `maxWidth: 300px`), and enabled 2-line wrapping (`215px` for categories, `200px` for sub-categories) while preserving `🏷️`, `📁`, and `📍` icons as requested.
+- **Bold `↳` Connector:** Updated the sub-category `↳` arrow to `color: "#475569"`, `fontSize: "13px"`, `fontWeight: 800`, aligned to top (`alignItems: "flex-start"`).
+
+### 44. Suppliers Table — Clean Emoji-Free Cells, 2-Line Wrap & Hover Popover (`ItemPopoverCell.tsx`, `Suppliers.tsx`) (2026-12-01)
+- **Multi-Line, Single-Item Popover & Optional Badge Icon (`ItemPopoverCell.tsx`):** Added optional `maxLines` and `showSinglePopover` props to `ItemPopoverCell` (sharing `renderPopoverPortal`), guarded `badgeIcon` so empty strings render clean `+N` pills without emojis, and added `maxLines` to `TextPopoverCell`.
+- **Clean Suppliers Table Columns (`Suppliers.tsx`):** Removed `🏷️`, `📂`, `📦`, and `📍` emojis from Brand pills, `Category & Sub-Category` (`width: 215px`), `Products Supplied & Secondary` (`width: 240px`), and `+N` badges, while enabling 2-line wrapping (`maxLines: 2`) and `showSinglePopover` across both columns.
+
+### 43. Production Readiness Targeted Remediation (2026-11-30)
+- **Wave 1 — Critical Security & AuthZ (`AUD-035`, `AUD-036`, `AUD-037`, `AUD-038`, `AUD-039`, `AUD-040`, `AUD-042`, `AUD-047a`, `AUD-048`, `AUD-051`):**
+  - Removed hardcoded `PEER_SERVICE_CREDENTIALS` from `core/config.py` and hardcoded WeCom credentials + `@all` broadcast fallback from `inquiries/wechat_service.py` (enforced constant-time HMAC, replay guard, strict PKCS7/corp_id, DTD-safe XML).
+  - Replaced unsigned Public RFQ tokens in `inquiries/public_quotes.py` with signed expiring HS256 JWTs, supplier membership verification, rate limiting, and `409` duplicate submission protection; validated `FRONTEND_URL` origin and registered supplier recipients on manual RFQ sends.
+  - Enforced per-entity RBAC in `search/service.py` (`GET /api/v1/search`), RBAC non-escalation & `super_admin` clone guard in `rbac/service.py`, and self-`PATCH` allow-listing in `users/routes.py`.
+  - Enforced `planning.view` before accepting `WS /planning/sheets/{id}/live` (`4403` reject) with first-frame auth protocol in `planning/routes.py` & `Planning.tsx`; failed closed on unmapped channels in `events/routes.py`.
+  - Blocked `.svg`/HTML uploads across 6 upload endpoints, added raster magic-byte + CSP sandbox headers on `/organizations/logo`, kept `purchase-bills`/consignment/quotation buckets private with signed URLs, and enforced subfolder RBAC + `is_relative_to()` on `/uploads/private/` & `/uploads/quotations/`.
+  - Tightened CORS allowlists (disallowing `*` with credentials), added CSP/HSTS headers, moved SSO handover to `#sso_handover=`, and gated `POST /masters/currencies/rates/sync`, `GET /masters/products/{id}`, and `GET /positions/{id}`.
+- **Wave 2 — Data Integrity, Finance & Inventory Concurrency (`AUD-036`, `AUD-044`, `AUD-045`, `AUD-048`, `AUD-049`):**
+  - Fixed inbound quotation matching in `inquiries/routes.py` & `email_inbound_worker.py` to decode signed `rfq_token` via `rfq_id` without blind fallback to `item.proposed_by` or arbitrary first `Supplier`.
+  - Hardened `finance/service.py` (`_verify_source_exists(..., lock=True)` in `add_payment`/`update_meta`, currency match & overpayment caps on payments and VAT receipts, USD Local Purchase double-division fix, storage cleanup on doc delete, process-guarded DDL) and clarified `Spot FX` vs Order-Locked FX in `FinancialReport.tsx`.
+  - Hardened `sales/service.py`, `purchases/local/service.py`, and `stock/*` (blocked `dispatched`/`lr`/`Inwarded` spoofing on create/PUT, blocked deleting dispatched SO or inwarded PO, added row & PG advisory locks, collision-safe `movement_no`, `_unlink_source_document()` on stock cancel/delete, scoped stock RBAC, fixed currency symbol in sale notifications).
+  - Neutralized CSV/XLSX formula cells and added 20 MB / 10k-row import caps in `masters/import_export.py`.
+- **Waves 3, 4, 5 & 6 — Startup Safety, Performance, Contracts & UI Polish (`AUD-041`, `AUD-043`, `AUD-046`, `AUD-047a`, `AUD-049`, `AUD-050a`):**
+  - Bootstrapped default durable-event consumers before starting background worker in `main.py` and added worker singleton reset in `tests/conftest.py`.
+  - Recognized `ylm-sess-`/`ihm-sess-`/`loc-`/`local-` standalone sessions and stopped terminal `401`/`403`/`404` polling storms in `ecosystemSession.ts`; suppressed `logger.exception` tracebacks for handled 4xx rollbacks in `database/session.py`.
+  - Moved `GET /inquiries/sample-template` above `GET /inquiries/{inquiry_id}`, removed duplicate `/organizations/public` route in `api/v1/router.py`, wrapped all protected routes in `App.tsx` with `<RouteGuard>`, made Inquiries KPI buckets mutually exclusive (`Inquiries.tsx`), prevented Stuffing Date pill wrapping (`Planning.tsx`), and enabled horizontal scroll on `Trash.tsx`.
+
+### 42. Master Production Readiness Remediation — Security, Finance, Migrations, Reliability & Polish (2026-11-28)
+- **P0 Security (`BUG-001`, `BUG-002`, `BUG-004`, `BUG-005`, `BUG-006`):**
+  - Restored Argon2id password hashing (`auth/security.py`, `auth/service.py`) with race-safe conditional rehashing of legacy plaintext passwords on successful login.
+  - Scrubbed hardcoded SMTP/Gmail App Password defaults from `core/config.py`, `.env.defaults`, `email_inbound_worker.py`, and redacted SMTP errors in `common/email.py`.
+  - Secured `POST /api/v1/inquiries/inbound-webhook` with HMAC-SHA256 (`hmac.compare_digest`), timestamp tolerance, replay rejection (`409`), rate limiting (`429`), strict Pydantic validation, and removed blind attachment to the latest `InquiryItem`.
+  - Hardened `tests/conftest.py` and `database/engine.py` to block hosted/Supabase DB connections during pytest (`NullPool` on local test PostgreSQL, disposable temp file on SQLite).
+  - Fixed `finance/service.py` & `FinancialReport.tsx` to preserve native order currencies using `Decimal` (`ROUND_HALF_UP`), eliminating the hardcoded `6.66` multiplier and mislabeled RMB-as-USD totals.
+- **P1 Reliability, Migrations & Operations (`BUG-008`, `BUG-011`, `BUG-012`, `BUG-013`, `BUG-014`, `BUG-015`, `BUG-018`):**
+  - Fixed `durable_events/routes.py` `db=db` keyword calls and mapped integration ingestion validation/conflict errors cleanly in `integration/routes.py`.
+  - Bounded JWT expiry (`ACCESS_TOKEN_EXPIRE_MINUTES=30`, max `120`; `REFRESH_TOKEN_EXPIRE_DAYS=30`, max `90`) and tightened `validate_production_secrets()` boot checks in `core/config.py`.
+  - Repaired fresh-DB Alembic migration idempotency (`9c0d1e2f3a4b`, `b3c4d5e6f7a8`, `c4d5e6f7a8b9`) and added forward reconciliation migration `h0c1d2e3f4a5` (`products.supplier_id` + `supplier_product_links.updated_at`, revising `z0a1b2c3d4e7`).
+  - Eliminated WebSocket DB session leaks via `verify_websocket_token()` in `auth/dependencies.py`, `events/routes.py`, and `planning/routes.py`, and bounded DB pooling to `10+10`.
+  - Removed misleading `"Storage Suspended (402)"` labels from `ProductGallery.tsx`.
+- **P2/P3 Performance, UI & RBAC Polish (`BUG-019`, `BUG-024`, `BUG-025`, `BUG-026`, `BUG-027`, `BUG-029`):**
+  - Eliminated direct-login `401 POST /global/ecosystem-session/establish` console spam in `ecosystemSession.ts` & `EcosystemSwitcher.tsx`.
+  - Replaced duplicate sidebar navigation icons (`IconBarChart`, `IconClipboardList`, `IconReceipt`, `IconTag` in `icons.tsx` / `nav.ts`), added pre-mount `<RouteGuard>` in `App.tsx`, locked `GET /masters/currencies/rates` with `Depends(get_current_user)`, replaced `COUNT(*) OVER ()` in `audit/repository.py` with separated page + narrow `COUNT(id)`, hardened/cached `/health/federation`, and resolved test-suite isolation & PG18 lock deadlocks.
+
 ### 41. Retired Orphaned `reporting.*` Permissions (`scripts/seed.py`)
 - **Removed `reporting.view` & `reporting.manage`:** Added `reporting.view` and `reporting.manage` to `seed_with_session`'s retired permissions cleanup in `backend/scripts/seed.py` (and purged them from the database) so the unused `REPORTING` module no longer appears under `OTHER MODULES` in RBAC / User Permission Overrides.
 

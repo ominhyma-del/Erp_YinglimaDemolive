@@ -35,7 +35,7 @@ async def perform_universal_search(
     db: AsyncSession = Depends(get_db_session),
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    """Execute universal search and return enveloped standard JSON response."""
-    result = await search_universal(db=db, query_str=q)
+    """Execute RBAC-filtered universal search and return enveloped standard JSON response."""
+    result = await search_universal(db=db, query_str=q, current_user=current_user)
     request_id = getattr(request.state, "request_id", "-")
     return build_success_response(data=result.model_dump(mode="json"), request_id=request_id)

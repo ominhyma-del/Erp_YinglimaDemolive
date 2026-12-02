@@ -618,11 +618,14 @@ function CompaniesView({
         const proposed = s.proposed_count || 0;
         const partial = Math.max(0, totalConsignments - fullyApproved - proposed);
 
+        // Mutually exclusive KPI buckets (AUD-049):
+        // Pending = proposed only, Ongoing = partial_approved only, Completed = fully_approved only;
+        // Approved = fullyApproved (cleanly distinct from ongoing/partial).
         total_order += totalConsignments;
-        completed += fullyApproved;
-        approved += fullyApproved + partial;
         pending += proposed;
-        ongoing += proposed + partial;
+        ongoing += partial;
+        approved += fullyApproved;
+        completed += fullyApproved;
       }
       onStatsUpdate?.({ pending, approved, ongoing, completed, total_order });
 
@@ -642,7 +645,7 @@ function CompaniesView({
     void loadSummaries();
   }, [loadSummaries, refreshKey]);
 
-  // Tab counts based on all loaded company summaries
+  // Tab counts based on mutually exclusive company lifecycle buckets (AUD-049)
   const tabCounts = useMemo(() => {
     let pending = 0;
     let ongoing = 0;
@@ -650,28 +653,41 @@ function CompaniesView({
     let completed = 0;
     summaries.forEach((s) => {
       const st = s.consignment_status;
+      const totalConsignments = s.consignment_count || 0;
       const fullyApproved = s.approved_count || 0;
       const proposed = s.proposed_count || 0;
+      const partial = Math.max(0, totalConsignments - fullyApproved - proposed);
 
-      if (proposed > 0 || st === "proposed") pending++;
-      if (st === "partial_approved" || proposed > 0) ongoing++;
-      if (fullyApproved > 0 || st === "partial_approved" || st === "fully_approved") approved++;
-      if (fullyApproved > 0 || st === "fully_approved") completed++;
+      if (st === "proposed" || (proposed > 0 && partial === 0 && fullyApproved === 0)) {
+        pending++;
+      } else if (st === "partial_approved" || partial > 0 || (proposed > 0 && fullyApproved > 0)) {
+        ongoing++;
+      } else if (st === "fully_approved" || (fullyApproved > 0 && proposed === 0 && partial === 0)) {
+        approved++;
+        completed++;
+      }
     });
     return { all: summaries.length, pending, ongoing, approved, completed };
   }, [summaries]);
 
-  // Filter company summaries according to active lifecycle tab
+  // Filter company summaries according to active lifecycle tab (mutually exclusive buckets, AUD-049)
   const filteredSummaries = useMemo(() => {
     if (statusTab === "all") return summaries;
     return summaries.filter((s) => {
       const st = s.consignment_status;
+      const totalConsignments = s.consignment_count || 0;
       const fullyApproved = s.approved_count || 0;
       const proposed = s.proposed_count || 0;
-      if (statusTab === "pending") return proposed > 0 || st === "proposed";
-      if (statusTab === "ongoing") return st === "partial_approved" || proposed > 0;
-      if (statusTab === "approved") return fullyApproved > 0 || st === "partial_approved" || st === "fully_approved";
-      if (statusTab === "completed") return fullyApproved > 0 || st === "fully_approved";
+      const partial = Math.max(0, totalConsignments - fullyApproved - proposed);
+
+      const isPending = st === "proposed" || (proposed > 0 && partial === 0 && fullyApproved === 0);
+      const isOngoing = !isPending && (st === "partial_approved" || partial > 0 || (proposed > 0 && fullyApproved > 0));
+      const isCompleted = !isPending && !isOngoing && (st === "fully_approved" || fullyApproved > 0);
+
+      if (statusTab === "pending") return isPending;
+      if (statusTab === "ongoing") return isOngoing;
+      if (statusTab === "approved") return isCompleted;
+      if (statusTab === "completed") return isCompleted;
       return true;
     });
   }, [summaries, statusTab]);

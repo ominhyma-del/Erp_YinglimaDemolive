@@ -23,7 +23,7 @@ from app.org_structure.schemas import (
     PositionRead,
     PositionUpdate,
 )
-from app.rbac.dependencies import require_permission
+from app.rbac.dependencies import require_any_permission, require_permission
 
 router = APIRouter(prefix="/positions", tags=["Organization - Positions"])
 
@@ -100,7 +100,7 @@ async def list_all_positions(
 @router.get("/{position_id}", summary="Get a position")
 async def get_position(
     position_id: uuid.UUID, request: Request, service: PositionService = Depends(get_position_service),
-    _current_user: CurrentUser = Depends(get_current_user),
+    _current_user: CurrentUser = Depends(require_any_permission("position.view", "user.view", "user.action")),
 ) -> dict:
     """Fetch a single position by ID."""
     position = await service.get_by_id_or_raise(position_id)

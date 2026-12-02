@@ -85,32 +85,54 @@ def _actor_display_name(current_user: CurrentUser) -> str:
 async def sheet_live_updates(
     websocket: WebSocket,
     sheet_id: uuid.UUID,
-    token: str = Query(..., description="Access token (same one used for Authorization: Bearer)."),
-    auth_service: AuthService = Depends(get_auth_service),
+    token: str | None = Query(default=None, description="Access token (or sent via initial auth frame)."),
 ) -> None:
     """
     Push every change made to this sheet to every other open tab, live.
-
-    Browsers can't set an ``Authorization`` header on a WebSocket
-    handshake, so the same access token normally sent as a Bearer header
-    is instead passed as ``?token=...`` here -- verified through the
-    exact same :meth:`AuthService.verify_access_token` path as every REST
-    request, so an expired/blacklisted/revoked token is rejected exactly
-    the same way.
-
-    Once connected, this socket only *receives* events (cell edits,
-    column/row changes, ...); the client keeps making its normal REST
-    calls to actually perform edits. See ``app.planning.ws_manager`` for
-    what triggers a broadcast and ``app.planning.service`` for the call
-    sites.
+    Hardened (AUD-039): supports first-frame auth and enforces planning.read / planning.view RBAC.
     """
-    try:
-        current_user = await auth_service.verify_access_token(token)
-    except UnauthorizedException:
-        await websocket.close(code=4401, reason="Invalid or expired token.")
+    import asyncio
+    from app.auth.dependencies import verify_websocket_token
+
+    already_accepted = False
+    if token:
+        try:
+            current_user = await verify_websocket_token(websocket, token)
+        except UnauthorizedException:
+            await websocket.accept()
+            await websocket.close(code=4401, reason="Invalid or expired token.")
+            return
+    else:
+        await websocket.accept()
+        already_accepted = True
+        try:
+            raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+            if len(raw_auth.encode("utf-8", errors="ignore")) > 65536:
+                raise UnauthorizedException("Auth frame too large.")
+            parsed = json.loads(raw_auth)
+            if not isinstance(parsed, dict) or parsed.get("action") != "auth" or not isinstance(parsed.get("token"), str):
+                raise UnauthorizedException("Missing auth token.")
+            current_user = await verify_websocket_token(websocket, parsed["token"])
+        except Exception:
+            try:
+                await websocket.close(code=4401, reason="Invalid or missing auth token.")
+            except Exception:
+                pass
+            return
+
+    user_perms = set(current_user.permissions or ())
+    if not (
+        current_user.is_super_admin
+        or "*" in user_perms
+        or "planning.view" in user_perms
+        or "planning.read" in user_perms
+    ):
+        if not already_accepted:
+            await websocket.accept()
+        await websocket.close(code=4403, reason="Insufficient permissions to view planning updates.")
         return
 
-    await connection_manager.connect(sheet_id, current_user.id, websocket)
+    await connection_manager.connect(sheet_id, current_user.id, websocket, already_accepted=already_accepted)
     try:
         while True:
             # This socket is push-only from the server's perspective, but we

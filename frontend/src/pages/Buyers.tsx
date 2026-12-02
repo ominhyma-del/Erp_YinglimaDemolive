@@ -1005,7 +1005,9 @@ export function BuyersPage() {
     fieldTitle = "Selected Items",
     fallbackItemsList?: Array<{ id: string; name: string }>,
     icon = "🏷️",
-    maxWidth = "175px"
+    maxWidth = "175px",
+    maxLines = 1,
+    showSinglePopover = false
   ) {
     if (!ids || !ids.length) return <span style={{ color: "#94a3b8" }}>—</span>;
     const names = ids
@@ -1025,6 +1027,8 @@ export function BuyersPage() {
         title={`📍 ${fieldTitle}`}
         badgeIcon="📍"
         maxWidth={maxWidth}
+        maxLines={maxLines}
+        showSinglePopover={showSinglePopover}
       />
     );
   }
@@ -3623,8 +3627,8 @@ export function BuyersPage() {
                         key={colIdx}
                         style={{
                           padding: colIdx === 0 || colIdx === 1 ? "10px 8px" : "10px 14px",
-                          width: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "240px" : colIdx === 4 ? "240px" : undefined,
-                          minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "160px" : colIdx === 4 ? "220px" : undefined,
+                          width: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "240px" : colIdx === 4 ? "260px" : undefined,
+                          minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "160px" : colIdx === 4 ? "230px" : undefined,
                           maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "85px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
                           textAlign: colIdx === 0 || colIdx === 1 ? "center" : colIdx === 10 ? "center" : "left",
                           fontWeight: 700,
@@ -3782,12 +3786,12 @@ export function BuyersPage() {
                       4: (
                         <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                           <div>
-                            {renderChips(r.category_ids, categories.items, "Product Categories", categoryNamesFallback.items, "🏷️", "175px")}
+                            {renderChips(r.category_ids, categories.items, "Product Categories", categoryNamesFallback.items, "🏷️", "215px", 2, true)}
                           </div>
                           {r.sub_category_ids && r.sub_category_ids.length > 0 && (
-                            <div style={{ display: "flex", alignItems: "center", gap: "3px" }}>
-                              <span style={{ color: "#94a3b8", fontSize: "11px", userSelect: "none", fontWeight: 700 }}>↳</span>
-                              {renderChips(r.sub_category_ids, subCategories.items, "Product Sub-Categories", subCategoryNamesFallback.items, "📁", "175px")}
+                            <div style={{ display: "flex", alignItems: "flex-start", gap: "3px" }}>
+                              <span style={{ color: "#475569", fontSize: "13px", userSelect: "none", fontWeight: 800, lineHeight: 1.2, marginTop: "1px" }}>↳</span>
+                              {renderChips(r.sub_category_ids, subCategories.items, "Product Sub-Categories", subCategoryNamesFallback.items, "📁", "200px", 2, true)}
                             </div>
                           )}
                         </div>

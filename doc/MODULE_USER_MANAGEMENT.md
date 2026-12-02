@@ -83,3 +83,26 @@ $$\text{Effective Permissions} = \left( \bigcup_{r \in \text{ActiveRoles}} \text
 4. **Dynamic Central Control Plane Linkage:**
    - Central user management navigation (`centralUsersUrl`) derives its host strictly from the active ERP registry via `getEcosystemErps()`, eliminating hardcoded local development hostnames or ports.
 
+
+
+## Master Production Readiness Remediation (2026-11-28)
+- **Argon2id Password Hashing Restoration (`BUG-001`, `auth/security.py`, `auth/service.py`):**
+  - Restored Argon2id password hashing (`hash_password()` never returns plaintext) and secure `verify_password()` supporting Argon2id hashes and controlled transition of legacy plaintext records.
+  - Successful legacy logins conditionally rehash the password to Argon2id via a race-safe conditional DB update; invalid passwords never trigger rehashing and raw password values are never logged or returned.
+- **Bounded JWT Lifetimes (`BUG-012`, `core/config.py`, `.env.defaults`):**
+  - Replaced the 10-year (`5256000` min) JWT expiry default with bounded defaults (`ACCESS_TOKEN_EXPIRE_MINUTES=30`, clamped to `1..120`; `REFRESH_TOKEN_EXPIRE_DAYS=30`, clamped to `1..90`).
+- **Central Session & Route-Guard Hardening (`BUG-019`, `BUG-027`, `ecosystemSession.ts`, `EcosystemSwitcher.tsx`, `App.tsx`):**
+  - Direct-login local sessions (`ylm-sess-*` / `ihm-sess-*` or without password/central session ID) skip `POST /global/ecosystem-session/establish` completely, eliminating dual `401` console bursts, while concurrent central calls are deduplicated.
+  - Added `<RouteGuard>` in `App.tsx` for `/users`, `/rbac`, `/effective-permissions`, `/positions`, `/audit`, `/trash`, `/organization`, and finance routes so unauthorized navigation stops before child API requests fire.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **RBAC Non-Escalation & Self-Update Allowlist (`AUD-038` — `rbac/routes.py`, `rbac/service.py`, `users/routes.py`):**
+  - Blocked self-granting user permission overrides and prevented non-`super_admin` operators from granting permissions they do not themselves hold.
+  - Guarded `super_admin` roles/sets in `clone_permission_set()` and user override flows.
+  - Restricted self-`PATCH /api/v1/users/{own_id}` (when caller lacks `user.update`) to safe personal profile fields, rejecting `position_id`, `manager_id`, `employment_status`, and identity mutations with `HTTP 403`.
+- **Position Detail RBAC (`AUD-047a` — `org_structure/position_routes.py`):**
+  - Gated `GET /api/v1/positions/{id}` with explicit view authorization instead of bare authentication.

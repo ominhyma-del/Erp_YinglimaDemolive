@@ -306,3 +306,15 @@ Inhyma and Yinglima maintain independent relational UUID namespaces. Products ar
 * **Separated Section & Delete Controls (`productgallery.*`):**
   * `productgallery.products.view` (**View Product Photos**), `productgallery.suppliers.view` (**View Supplier Photos**), `productgallery.quotations.view` (**View Quotation Docs**), and `productgallery.delete` (**Delete Photos / Media**). The Product Gallery sidebar link and route open automatically whenever any of the 3 tab permissions is granted.
   * `ProductGallery.tsx` hides unauthorized tabs/sections and skips fetching disabled sections; `PATCH /masters/products/{id}` and `PATCH /suppliers/{id}` allow `productgallery.delete` strictly for media-only updates.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Product Image Upload Validation & Detail RBAC (`AUD-040`, `AUD-047a` — `masters/products/routes.py`):**
+  - Enforced file size, raster extension, and magic-byte validation on product image uploads (blocking SVG/HTML uploads).
+  - Enforced `product.view` (and legitimate cross-module view permissions) on `GET /api/v1/masters/products/{product_id}`.
+- **CSV/XLSX Export Formula Neutralization & Import Limits (`AUD-048` — `masters/import_export.py`):**
+  - Prefixed formula-leading cell values (`=`, `+`, `-`, `@`, `	`, `
+`) during CSV/XLSX export to prevent spreadsheet formula injection, and enforced 20 MB / 10,000-row import caps.

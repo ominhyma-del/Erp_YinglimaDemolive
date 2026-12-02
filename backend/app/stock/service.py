@@ -10,7 +10,7 @@ import uuid
 from datetime import date
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -106,7 +106,16 @@ class StockMovementService:
                     }
                 grouped_requests[key]["total_requested"] += accepted
 
-            for grp in grouped_requests.values():
+            is_postgres = bool(self.session.bind and self.session.bind.dialect.name == "postgresql")
+            for grp_key in sorted(grouped_requests.keys(), key=lambda k: str(k)):
+                grp = grouped_requests[grp_key]
+                if is_postgres:
+                    # Serialize concurrent outward checks for the same product inside this transaction (AUD-045)
+                    lock_label = f"stock_outward:{grp_key[0] or grp_key[1] or grp_key[2]}"
+                    await self.session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                        {"k": lock_label},
+                    )
                 available_stock = await self.repository.get_current_stock(
                     product_id=grp["product_id"],
                     product_code=grp["product_code"],
@@ -179,6 +188,23 @@ class StockMovementService:
         await self.session.refresh(movement)
         return movement
 
+    async def _unlink_source_document(self, movement: StockMovement) -> None:
+        """Clear linked stock_movement_id/number on LocalPurchase or SaleOrder when a movement is cancelled/deleted (AUD-045)."""
+        if movement.purchase_id:
+            lp = await self.session.get(LocalPurchase, movement.purchase_id)
+            if lp and lp.stock_movement_id == movement.id:
+                lp.stock_movement_id = None
+                lp.stock_movement_number = None
+                if (lp.status or "").strip().lower() == "inwarded":
+                    lp.status = "Confirmed"
+        if movement.sale_order_id:
+            so = await self.session.get(SaleOrder, movement.sale_order_id)
+            if so and so.stock_movement_id == movement.id:
+                so.stock_movement_id = None
+                so.stock_movement_number = None
+                if (so.status or "").strip().lower() == "dispatched":
+                    so.status = "confirmed"
+
     async def cancel_movement(
         self, movement_id: uuid.UUID, reason: str | None = None
     ) -> StockMovement:
@@ -206,13 +232,14 @@ class StockMovementService:
         movement.status = "cancelled"
         if reason:
             movement.remarks = f"{movement.remarks or ''} [Cancelled: {reason}]".strip()
+        await self._unlink_source_document(movement)
 
         await self.session.commit()
         await self.session.refresh(movement)
         return movement
 
     async def delete_movement(self, movement_id: uuid.UUID) -> None:
-        """Soft delete a stock movement, checking stock integrity."""
+        """Soft delete a stock movement, checking stock integrity and unlinking source PO/SO."""
         movement = await self.get_movement(movement_id)
 
         # Guard inward deletion if confirmed: Ensure deleting will not cause negative stock
@@ -232,6 +259,7 @@ class StockMovementService:
                             f"{accepted:g} units. Items have already been dispatched."
                         )
 
+        await self._unlink_source_document(movement)
         await self.repository.delete_movement(movement)
 
 

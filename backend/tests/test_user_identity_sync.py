@@ -95,7 +95,7 @@ async def test_internal_users_unauthorized_with_wrong_token(test_client: AsyncCl
 
 async def test_internal_user_check_and_provision(test_client: AsyncClient):
     """Verify check -> provision -> check sequence with service credential."""
-    auth_header = {"Authorization": f"Bearer {settings.FEDERATION_SERVICE_CREDENTIAL}"}
+    auth_header = {"Authorization": f"Bearer {settings.get_outbound_service_credential()}"}
 
     # 1. Check non-existent user
     check1 = await test_client.post(

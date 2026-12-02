@@ -40,9 +40,7 @@ from app.masters.payment_modes.routes import router as payment_modes_router
 from app.masters.supplier_types.routes import router as supplier_types_router
 from app.masters.uom.routes import router as uom_router
 from app.masters.warehouses.routes import router as warehouses_router
-from app.organizations.dependencies import get_organization_service
 from app.organizations.routes import router as organizations_router
-from app.organizations.service import OrganizationService
 from app.org_structure.leadership_routes import router as leadership_router
 from app.org_structure.position_routes import router as positions_router
 from app.org_structure.reporting_routes import router as reporting_router
@@ -152,20 +150,3 @@ api_router.include_router(integration_router)
 from app.durable_events.routes import router as durable_events_router  # noqa: E402
 
 api_router.include_router(durable_events_router)
-
-
-@api_router.get("/organizations/public", summary="Get public organization info for login page")
-async def get_public_org_info(
-    request: Request,
-    organization_service: OrganizationService = Depends(get_organization_service),
-) -> dict:
-    try:
-        org = await organization_service.repository.get_singleton()
-    except Exception:
-        org = None
-    name = (org.company_name.strip() if org and org.company_name else "Yinglima")
-    logo = org.logo_url if org else None
-    return build_success_response(
-        data={"id": str(org.id) if org else "default", "name": name, "company_name": name, "logo_url": logo},
-        request_id=getattr(request.state, "request_id", "-"),
-    )

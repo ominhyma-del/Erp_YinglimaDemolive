@@ -104,13 +104,22 @@ async def get_organization_logo_image(
     if organization.logo_data and organization.logo_data.startswith("data:"):
         try:
             header, encoded = organization.logo_data.split(",", 1)
-            mime = header.split(";")[0].replace("data:", "") or "image/png"
+            mime = (header.split(";")[0].replace("data:", "") or "image/png").strip().lower()
+            if mime not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+                raise HTTPException(status_code=400, detail="Unsupported logo image format.")
             image_bytes = base64.b64decode(encoded)
             return Response(
                 content=image_bytes,
                 media_type=mime,
-                headers={"Cache-Control": "public, max-age=86400", "Vary": "Origin"},
+                headers={
+                    "Cache-Control": "public, max-age=86400",
+                    "Vary": "Origin",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                },
             )
+        except HTTPException:
+            raise
         except Exception:
             pass
 
@@ -155,8 +164,20 @@ async def create_organization(
     return build_success_response(data=data, request_id=request.state.request_id, message="Resource created successfully.")
 
 
-ALLOWED_LOGO_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif", "svg"}
+ALLOWED_LOGO_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
 MAX_LOGO_SIZE = 5 * 1024 * 1024  # 5 MB
+
+
+def _detect_raster_logo_mime(content: bytes) -> str | None:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 @router.patch("", summary="Update the organization profile")
@@ -202,10 +223,15 @@ async def upload_organization_logo(
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_LOGO_EXTENSIONS:
         raise BadRequestException(
-            f"Unsupported image format '.{ext}'. Allowed formats: PNG, JPG, JPEG, WEBP, GIF, SVG."
+            f"Unsupported image format '.{ext}'. Allowed formats: PNG, JPG, JPEG, WEBP, GIF."
         )
 
-    mime = file.content_type or guess_content_type(filename)
+    detected_mime = _detect_raster_logo_mime(content)
+    if detected_mime is None:
+        raise BadRequestException(
+            "Uploaded logo file is not a valid raster image (PNG, JPEG, WEBP, or GIF)."
+        )
+    mime = detected_mime
     b64_content = base64.b64encode(content).decode("ascii")
     data_uri = f"data:{mime};base64,{b64_content}"
 

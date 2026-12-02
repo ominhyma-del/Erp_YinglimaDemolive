@@ -7,7 +7,9 @@ to view RFQ specifications and submit their quotations directly into the ERP.
 
 from __future__ import annotations
 
+import time
 import uuid
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -33,51 +35,86 @@ from app.suppliers.models import Supplier
 
 router = APIRouter(prefix="/public/rfq", tags=["Public Supplier RFQ"])
 
+_RFQ_TOKEN_AUDIENCE = "yinglima-public-rfq"
+_RFQ_TOKEN_ISSUER = "yinglima-erp"
+_RFQ_TOKEN_TTL_DAYS = 30
+_PUBLIC_RFQ_RATE_WINDOW_SECONDS = 60.0
+_PUBLIC_RFQ_MAX_REQUESTS_PER_WINDOW = 30
+_public_rfq_hits: dict[str, list[float]] = defaultdict(list)
+
+
+def _enforce_public_rfq_rate_limit(request: Request) -> None:
+    client_ip = (request.client.host if request.client else "unknown") or "unknown"
+    now = time.monotonic()
+    bucket = _public_rfq_hits[client_ip]
+    cutoff = now - _PUBLIC_RFQ_RATE_WINDOW_SECONDS
+    while bucket and bucket[0] < cutoff:
+        bucket.pop(0)
+    if len(bucket) >= _PUBLIC_RFQ_MAX_REQUESTS_PER_WINDOW:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please try again shortly.",
+        )
+    bucket.append(now)
+
+
+def _verify_supplier_in_rfq(rfq: RFQ, supplier_id: uuid.UUID) -> None:
+    allowed = {str(sid).strip().lower() for sid in (rfq.supplier_ids or []) if sid}
+    if not allowed or str(supplier_id).lower() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This quotation link is not authorized for the specified supplier.",
+        )
+
 
 def generate_rfq_token(rfq_id: uuid.UUID, item_id: uuid.UUID, supplier_id: uuid.UUID) -> str:
-    """Generate a clean, compact URL slug for supplier's private quotation submission."""
-    return f"{rfq_id.hex}_{supplier_id.hex}"
+    """Generate a signed, expiring HS256 JWT token for supplier quotation submission (AUD-036)."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": "supplier_rfq",
+        "aud": _RFQ_TOKEN_AUDIENCE,
+        "iss": _RFQ_TOKEN_ISSUER,
+        "jti": str(uuid.uuid4()),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(days=_RFQ_TOKEN_TTL_DAYS)).timestamp()),
+        "rfq_id": str(rfq_id),
+        "item_id": str(item_id),
+        "supplier_id": str(supplier_id),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm="HS256")
 
 
 def decode_rfq_token(token: str) -> dict[str, Any]:
-    """Decode and validate a supplier RFQ token (supports clean short token and JWT)."""
-    clean_token = token.strip()
+    """Decode and strictly verify a signed supplier RFQ JWT token (rejects unsigned tokens)."""
+    clean_token = (token or "").strip()
+    if not clean_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired quotation link.",
+        )
 
-    # 1. Compact format: rfq_hex_supplier_hex
-    if "_" in clean_token:
-        parts = clean_token.split("_")
-        if len(parts) == 2:
-            try:
-                rfq_uuid = uuid.UUID(parts[0])
-                supplier_uuid = uuid.UUID(parts[1])
-                return {
-                    "sub": "supplier_rfq",
-                    "rfq_id": str(rfq_uuid),
-                    "supplier_id": str(supplier_uuid),
-                    "item_id": None,
-                }
-            except Exception:
-                pass
-
-    # 2. Standard JWT token format
     try:
         payload = jwt.decode(
             clean_token,
             settings.JWT_SECRET_KEY,
             algorithms=["HS256"],
+            audience=_RFQ_TOKEN_AUDIENCE,
+            issuer=_RFQ_TOKEN_ISSUER,
         )
         if payload.get("sub") != "supplier_rfq":
             raise ValueError("Invalid token subject")
+        uuid.UUID(str(payload.get("rfq_id")))
+        uuid.UUID(str(payload.get("supplier_id")))
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
             detail="This Request for Quotation link has expired.",
         )
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid quotation link token: {e}",
+            detail="Invalid or expired quotation link.",
         )
 
 
@@ -97,6 +134,7 @@ async def get_public_rfq_details(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """Fetch public RFQ details for the supplier to review product requirements."""
+    _enforce_public_rfq_rate_limit(request)
     token_data = decode_rfq_token(token)
     rfq_id = uuid.UUID(token_data["rfq_id"])
     supplier_id = uuid.UUID(token_data["supplier_id"])
@@ -106,6 +144,7 @@ async def get_public_rfq_details(
     rfq = (await db.execute(rfq_stmt)).scalar_one_or_none()
     if not rfq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request for Quotation not found or expired.")
+    _verify_supplier_in_rfq(rfq, supplier_id)
 
     item_id = rfq.inquiry_item_id
 
@@ -198,15 +237,17 @@ async def submit_public_rfq_quotation(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Submit a quotation from the supplier for the specified RFQ."""
+    _enforce_public_rfq_rate_limit(request)
     token_data = decode_rfq_token(token)
     rfq_id = uuid.UUID(token_data["rfq_id"])
     supplier_id = uuid.UUID(token_data["supplier_id"])
 
-    # Load RFQ to get item_id and creator user_id
-    rfq_stmt = select(RFQ).where(RFQ.id == rfq_id)
+    # Load non-deleted RFQ and verify supplier membership
+    rfq_stmt = select(RFQ).where(RFQ.id == rfq_id, RFQ.deleted_at.is_(None))
     rfq = (await db.execute(rfq_stmt)).scalar_one_or_none()
     if not rfq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request for Quotation not found.")
+    _verify_supplier_in_rfq(rfq, supplier_id)
 
     item_id = rfq.inquiry_item_id
     creator_id = rfq.created_by
@@ -216,6 +257,19 @@ async def submit_public_rfq_quotation(
     item = (await db.execute(item_stmt)).scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inquiry item not found.")
+
+    # Enforce single/idempotent quotation submission per supplier for this RFQ item
+    existing_quote_stmt = select(Quotation).where(
+        Quotation.inquiry_item_id == item_id,
+        Quotation.supplier_id == supplier_id,
+        Quotation.deleted_at.is_(None),
+    )
+    existing_quote = (await db.execute(existing_quote_stmt)).scalars().first()
+    if existing_quote is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A quotation has already been submitted for this RFQ link.",
+        )
 
     # Parse expected date if provided
     exp_date: date | None = None

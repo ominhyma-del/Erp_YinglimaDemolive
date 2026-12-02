@@ -192,10 +192,12 @@ export function createSsoHandoverUrl(targetBaseUrl: string, targetPath?: string)
     if (targetPath) {
       url.pathname = targetPath;
     }
-    url.searchParams.set("sso_handover", btoa(JSON.stringify(payload)));
+    const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
+    hashParams.set("sso_handover", btoa(JSON.stringify(payload)));
+    url.hash = hashParams.toString();
     return url.toString();
   } catch {
-    const separator = safeBaseUrl.includes("?") ? "&" : "?";
+    const separator = safeBaseUrl.includes("#") ? "&" : "#";
     return `${safeBaseUrl}${separator}sso_handover=${encodeURIComponent(btoa(JSON.stringify(payload)))}`;
   }
 }
@@ -203,6 +205,7 @@ export function createSsoHandoverUrl(targetBaseUrl: string, targetPath?: string)
 /** The parts of a central (ERP_Main) session that routing needs. */
 export interface CentralSessionLike {
   session_id?: string;
+  exchange_code?: string;
   email?: string;
   display_name?: string;
   role?: string;
@@ -233,7 +236,7 @@ export function erpUrlFor(key: string, s?: CentralSessionLike | null): string {
 export function createSsoHandoverUrlFromSession(targetBaseUrl: string, s: CentralSessionLike): string {
   const safeBaseUrl = sanitizeEnvMatchedUrl(targetBaseUrl);
   if (!safeBaseUrl || !s.session_id) return "#";
-  const payload = {
+  const payload: Record<string, unknown> = {
     role: s.role || "global_user",
     user: s.display_name || s.email || "",
     email: s.email || "",
@@ -242,8 +245,13 @@ export function createSsoHandoverUrlFromSession(targetBaseUrl: string, s: Centra
     ts: Date.now(),
     sig: SSO_SIGNATURE,
   };
+  if (s.exchange_code) {
+    payload.exchange_code = s.exchange_code;
+  }
   const url = new URL(safeBaseUrl, window.location.origin);
-  url.searchParams.set("sso_handover", btoa(JSON.stringify(payload)));
+  const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
+  hashParams.set("sso_handover", btoa(JSON.stringify(payload)));
+  url.hash = hashParams.toString();
   return url.toString();
 }
 
@@ -343,10 +351,21 @@ export async function enforceCentralLanding(thisErpKey: string): Promise<"ok" | 
 type HandoverResult = "logged-in" | "already-logged-in" | "not-logged-in";
 let handoverInFlight: Promise<HandoverResult> | null = null;
 
+export function hasSsoHandoverInLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    if (hashParams.has("sso_handover")) return true;
+    return new URLSearchParams(window.location.search).has("sso_handover");
+  } catch {
+    return false;
+  }
+}
+
 export function processIncomingSsoHandover(): Promise<HandoverResult> {
   if (!handoverInFlight) {
     try {
-      if (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("sso_handover")) {
+      if (hasSsoHandoverInLocation()) {
         sessionStorage.setItem("ihm_handover_pending", "1");
       }
     } catch {
@@ -373,8 +392,9 @@ export function resetIncomingSsoHandoverForTests(): void {
 
 async function runIncomingSsoHandover(): Promise<HandoverResult> {
   if (typeof window === "undefined") return "not-logged-in";
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const urlParams = new URLSearchParams(window.location.search);
-  const token = urlParams.get("sso_handover");
+  const token = hashParams.get("sso_handover") || urlParams.get("sso_handover");
 
   let hasValidToken = false;
   let targetSessionId: string | undefined;
@@ -382,12 +402,14 @@ async function runIncomingSsoHandover(): Promise<HandoverResult> {
   let targetEmail = "admin@example.com";
   let allowedErps = ["*"];
 
-  // 1. Process URL Token if present
+  // 1. Process URL Token if present (prefer hash fragment; fallback to legacy query param)
   if (token) {
     if (typeof window !== "undefined") {
+      hashParams.delete("sso_handover");
       urlParams.delete("sso_handover");
       const newQuery = urlParams.toString() ? `?${urlParams.toString()}` : "";
-      window.history.replaceState(null, "", `${window.location.pathname}${newQuery}${window.location.hash}`);
+      const newHash = hashParams.toString() ? `#${hashParams.toString()}` : "";
+      window.history.replaceState(null, "", `${window.location.pathname}${newQuery}${newHash}`);
     }
     try {
       const json = atob(token);

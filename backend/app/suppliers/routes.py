@@ -315,10 +315,19 @@ async def upload_supplier_media(
     Upload a supplier visit photo/video to Cloud Storage (bucket 'yinglima-supplier-media'),
     falling back to local disk (uploads/suppliers/) if cloud storage is unavailable.
     """
+    from app.common.storage import RASTER_IMAGE_EXTENSIONS, validate_file_upload
+
     content = await file.read()
+    filename = file.filename or "supplier_media.jpg"
+    validate_file_upload(
+        filename,
+        content,
+        allowed_extensions=RASTER_IMAGE_EXTENSIONS | {"mp4", "webm", "mov"},
+        max_size=25 * 1024 * 1024,
+    )
     media_url, _ = await save_uploaded_file(
         content=content,
-        original_filename=file.filename or "supplier_media.jpg",
+        original_filename=filename,
         bucket="yinglima-supplier-media",
         local_subfolder="suppliers",
         content_type=file.content_type,

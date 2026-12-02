@@ -1561,14 +1561,22 @@ export function SuppliersPage() {
     }
   }, [liveConnectionStatus]);
 
-  function renderTruncatedText(text: string | null | undefined, maxLen = 22, modalTitle = "Details", icon = "📍") {
+  function renderTruncatedText(
+    text: string | null | undefined,
+    maxLen = 22,
+    modalTitle = "Details",
+    icon = "📍",
+    maxWidth = "150px",
+    maxLines = 1
+  ) {
     return (
       <TextPopoverCell
         text={text}
         maxLen={maxLen}
         title={modalTitle}
         icon={icon}
-        maxWidth="150px"
+        maxWidth={maxWidth}
+        maxLines={maxLines}
         emptyText="—"
       />
     );
@@ -1578,7 +1586,13 @@ export function SuppliersPage() {
     ids: string[] | undefined,
     tableKey: string,
     modalTitle = "Selected Items",
-    icon = "🏷️"
+    icon = "🏷️",
+    options?: {
+      maxWidth?: string;
+      maxLines?: number;
+      showSinglePopover?: boolean;
+      badgeIcon?: string;
+    }
   ) {
     if (!ids || !ids.length) return <span className="muted">—</span>;
     const resolvedNames = ids.map((id) => {
@@ -1619,9 +1633,12 @@ export function SuppliersPage() {
       <ItemPopoverCell
         items={cleanNames}
         icon={icon}
-        itemIcon={icon}
-        title={`📍 ${modalTitle}`}
-        badgeIcon="📍"
+        itemIcon={icon || "•"}
+        title={icon ? `${icon} ${modalTitle}` : modalTitle}
+        badgeIcon={options?.badgeIcon ?? "📍"}
+        maxWidth={options?.maxWidth}
+        maxLines={options?.maxLines}
+        showSinglePopover={options?.showSinglePopover}
       />
     );
   }
@@ -4861,6 +4878,10 @@ export function SuppliersPage() {
                               ? { textAlign: "center" }
                               : idx === 2
                               ? { width: "260px", minWidth: "200px", maxWidth: "270px" }
+                              : idx === 3
+                              ? { width: "215px", minWidth: "185px", maxWidth: "245px" }
+                              : idx === 4
+                              ? { width: "240px", minWidth: "210px", maxWidth: "270px" }
                               : idx === 7
                               ? { width: "105px", minWidth: "95px", maxWidth: "115px" }
                               : {}),
@@ -5038,7 +5059,7 @@ export function SuppliersPage() {
                                             display: "inline-block",
                                           }}
                                         >
-                                          🏷️ {s.brand_description}
+                                          {s.brand_description}
                                         </span>
                                       </div>
                                     ) : null}
@@ -5047,15 +5068,25 @@ export function SuppliersPage() {
                               );
                             case 3:
                               return (
-                                <td key="cell-3" style={getFreezeStyle(3, false)}>
+                                <td key="cell-3" style={{ width: "215px", minWidth: "185px", maxWidth: "245px", ...getFreezeStyle(3, false) }}>
                                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                                     <div>
-                                      {chipList(s.category_ids, "categories", "Categories", "🏷️")}
+                                      {chipList(s.category_ids, "categories", "Categories", "", {
+                                        maxWidth: "185px",
+                                        maxLines: 2,
+                                        showSinglePopover: true,
+                                        badgeIcon: "",
+                                      })}
                                     </div>
                                     {s.sub_category_ids && s.sub_category_ids.length > 0 && (
-                                      <div style={{ display: "flex", alignItems: "center", gap: "3px" }}>
-                                        <span style={{ color: "#94a3b8", fontSize: "11px", userSelect: "none", fontWeight: 700 }}>↳</span>
-                                        {chipList(s.sub_category_ids, "subCategories", "Sub-Categories", "📂")}
+                                      <div style={{ display: "flex", alignItems: "flex-start", gap: "3px" }}>
+                                        <span style={{ color: "#475569", fontSize: "13px", userSelect: "none", fontWeight: 800, lineHeight: 1.2, marginTop: "1px" }}>↳</span>
+                                        {chipList(s.sub_category_ids, "subCategories", "Sub-Categories", "", {
+                                          maxWidth: "175px",
+                                          maxLines: 2,
+                                          showSinglePopover: true,
+                                          badgeIcon: "",
+                                        })}
                                       </div>
                                     )}
                                   </div>
@@ -5067,24 +5098,36 @@ export function SuppliersPage() {
 
                               if (!hasProducts && !hasSecondary) {
                                 return (
-                                  <td key="cell-4" style={getFreezeStyle(4, false)}>
+                                  <td key="cell-4" style={{ width: "240px", minWidth: "210px", maxWidth: "270px", ...getFreezeStyle(4, false) }}>
                                     <span className="muted">—</span>
                                   </td>
                                 );
                               }
 
                               return (
-                                <td key="cell-4" style={getFreezeStyle(4, false)}>
+                                <td key="cell-4" style={{ width: "240px", minWidth: "210px", maxWidth: "270px", ...getFreezeStyle(4, false) }}>
                                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                                     {hasProducts && (
                                       <div>
-                                        {chipList(s.product_ids, "products", "Products Supplied", "📦")}
+                                        {chipList(s.product_ids, "products", "Products Supplied", "", {
+                                          maxWidth: "215px",
+                                          maxLines: 2,
+                                          showSinglePopover: true,
+                                          badgeIcon: "",
+                                        })}
                                       </div>
                                     )}
                                     {hasSecondary && (
-                                      <div style={{ display: "flex", alignItems: "center", gap: "3px" }}>
-                                        {hasProducts && <span style={{ color: "#94a3b8", fontSize: "11px", userSelect: "none", fontWeight: 700 }}>↳</span>}
-                                        {renderTruncatedText(s.secondary_products_description, 20, "Secondary Products", "📦")}
+                                      <div style={{ display: "flex", alignItems: "flex-start", gap: "3px" }}>
+                                        {hasProducts && <span style={{ color: "#475569", fontSize: "13px", userSelect: "none", fontWeight: 800, lineHeight: 1.2, marginTop: "1px" }}>↳</span>}
+                                        {renderTruncatedText(
+                                          s.secondary_products_description,
+                                          48,
+                                          "Secondary Products",
+                                          "",
+                                          "215px",
+                                          2
+                                        )}
                                       </div>
                                     )}
                                   </div>

@@ -99,3 +99,27 @@ The **Financial Report & Payment Planner** module (`/finance/report`) provides a
   - `consignment_overview.cargo_status.view`: View Section 3 (`Cargo Status — Shipment Checklist Details` + `Cargo Checklist` badge).
   - `consignment_overview.cargo_status.edit`: Toggle `Yes`/`No` checklist items and edit `ETD Origin`, `ETA Port`, `Forwarder`, and `Cargo Remark`.
   - `consignment_overview.product_summary.view`: View Section 4 (`Product Summary` table).
+
+
+## Master Production Readiness Remediation (2026-11-28)
+- **Native-Currency Accuracy (`BUG-006`, `finance/service.py`, `FinancialReport.tsx`):**
+  - Eliminated the unexplained hardcoded `6.66` USD/RMB multiplier and fixed currency mislabeling so every sales order retains its real native currency (`RMB`/`CNY`, `USD`, etc.) using `Decimal` arithmetic (`ROUND_HALF_UP`).
+  - Currency conversion only applies when an explicit, validated positive exchange rate is available in the active rate direction; otherwise the report preserves native currency with an explicit `"Rate unavailable"` indicator and never sums un-normalized mixed currencies.
+- **Pre-Mount Route Protection (`BUG-027`, `frontend/src/App.tsx`):**
+  - Wrapped `/finance/report`, `/finance/consignment-overview`, and `/finance/vat-return` in `<RouteGuard>` so unauthorized users render `<ForbiddenPage>` immediately without firing background `403` API bursts.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Payment & Meta Integrity (`AUD-044` — `finance/service.py`):**
+  - Wired `_verify_source_exists(..., lock=True)` into `add_payment()` and `update_meta()` so orphaned payments/metadata cannot be created against non-existent or soft-deleted sources.
+  - Enforced currency matching and remaining-balance overpayment caps on payments.
+  - Fixed USD Local Purchase double-division across both report rows and KPI aggregates by branching conversion on each purchase's native currency.
+  - Deleted backing storage objects when removing consignment documents (`delete_consignment_document()`).
+  - Guarded `_ensure_consignment_table()` behind a process-level flag (and skipped raw PostgreSQL DDL on SQLite test engines).
+- **Private Consignment Document Storage (`AUD-040` — `finance/routes.py`, `finance/service.py`):**
+  - Enforced file extension, size, and magic-byte validation on consignment uploads and kept documents in private storage buckets served via signed URLs.
+- **Spot FX vs Order-Locked FX Clarity (`AUD-044` — `frontend/src/pages/finance/FinancialReport.tsx`):**
+  - Preserved per-order locked `usd_exchange_rate` calculations for Sale Orders while labeling the header rate badge explicitly as `Spot FX: 1 USD = ¥... RMB` with a tooltip explaining Spot FX vs Order-Locked FX.

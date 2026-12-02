@@ -101,3 +101,11 @@ In industrial procurement and international trade, **the cheapest supplier is NO
    * Adding or editing a lower-priced supplier quote **never** promotes that supplier to row 1 or overwrites the main row's `SUPPLIER BRAND` automatically—it stays in its added position while the green **`LOWEST`** badge highlights whichever quote has the lowest price.
 6. **Granular Trade History Permission (`product_price.trade_history`):**
    * The `📜 History`, `📜 Full Trade History`, and `📜 View Trade & Price History` buttons in `ProductPrices.tsx` (and `GET /inventory/product-prices/{product_id}/history` alongside `local_purchase.price_history`) are gated by `product_price.trade_history` (**View Trade History**), allowing admins to grant or revoke Trade & Price History independently of `product_price.view`.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Import File Validation (`AUD-040` — `masters/product_prices/routes.py`):**
+  - Applied unified upload size, extension, and magic-byte validation before reading uploaded spreadsheet/CSV files into memory.

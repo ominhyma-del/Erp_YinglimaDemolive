@@ -3,7 +3,7 @@
 **System:** Yinglima_ERP  
 **Module:** ERP Settings, Audit Logs & Trash Recovery (`/organization`, `/audit`, `/trash`)  
 **Status:** Active / Production Ready  
-**Last Updated:** 2026-11-27  
+**Last Updated:** 2026-11-28  
 
 ---
 
@@ -99,3 +99,42 @@ This module handles governance, data protection, and traceability:
 - Navigating to `/trash` or returning via back button renders the data table and category counter badges at **0ms** immediately without skeleton reset.
 - Background revalidation refreshes live state silently.
 
+
+
+## 7. Master Production Readiness Remediation (2026-11-28)
+- **Audit Log Pagination Optimization (`BUG-026`, `audit/repository.py`):**
+  - Overrode `AuditRepository.paginated_list()` to execute an indexed page query plus a separate narrow `SELECT COUNT(audit_logs.id)` query instead of materializing wide JSON `TEXT` columns inside `COUNT(*) OVER ()`.
+- **Federation Health Latency & Least-Privilege Exposure (`BUG-026`, `api/v1/health.py`):**
+  - `GET /api/v1/health/federation` now returns an immediate minimal payload anonymously (0 outbound peer HTTP probes) and runs parallel `asyncio.gather` peer checks with a 2.0s timeout and 15s TTL cache only for authenticated operators/spoke services.
+- **WebSocket Pool & Connection Safety (`BUG-014`, `auth/dependencies.py`, `events/routes.py`, `planning/routes.py`, `database/engine.py`):**
+  - Replaced `Depends(get_db_session)` on long-lived WebSocket endpoints with short-lived `verify_websocket_token()` sessions released immediately after auth handshake; bounded production pool to `pool_size=10, max_overflow=10` and enabled `NullPool` under pytest.
+- **Production Boot Guards & Test DB Isolation (`BUG-005`, `BUG-015`, `core/config.py`, `tests/conftest.py`):**
+  - Enforced startup validation rejecting default/weak JWT secrets, insecure dev flags, and wildcard CORS in production (`ENVIRONMENT=production`).
+  - Hardened `tests/conftest.py` to refuse hosted/Supabase/production DB URLs during pytest and default to an isolated disposable SQLite file cleaned up on session exit.
+- **Durable Events, Integration Error Mapping & Fresh-DB Migrations (`BUG-008`, `BUG-011`, `BUG-013`, `BUG-024`, `BUG-025`):**
+  - Fixed `durable_events/routes.py` keyword argument calls (`db=db`), mapped domain/validation errors cleanly in `integration/routes.py` (`400`/`409`/`200 NOOP` instead of `500`), made fresh-DB Alembic migrations idempotent through single head `h0c1d2e3f4a5` (reconciling `products.supplier_id` and `supplier_product_links.updated_at`), and assigned distinct sidebar navigation icons (`IconBarChart`, `IconClipboardList`, `IconReceipt`, `IconTag`) in `nav.ts`.
+
+
+---
+
+## Production Readiness Targeted Remediation (2026-11-30)
+
+- **Core Config, CORS & Security Headers (`AUD-035`, `AUD-042` — `core/config.py`, `main.py`, `middleware/security_headers.py`):**
+  - Removed hardcoded `PEER_SERVICE_CREDENTIALS` defaults from `core/config.py` (now defaults to `""`, injected solely via environment variables; manual rotation required in production `.env`).
+  - Replaced wildcard CORS origin reflection with explicit allowlists and fail-closed checks when `CORS_ALLOW_CREDENTIALS=True`; added CSP and production HSTS headers.
+- **Universal Search RBAC (`AUD-037` — `search/routes.py`, `search/service.py`):**
+  - Filtered all 11 universal search entity groups strictly against the caller's effective RBAC permissions (preventing cross-module data leakage of Users, Buyers, Organization, and Trash).
+- **Organization Branding, Duplicate Route Cleanup & Private Uploads (`AUD-040`, `AUD-047a` — `organizations/routes.py`, `api/v1/router.py`, `main.py`):**
+  - Blocked `.svg` logo uploads, validated raster magic bytes, and emitted `Content-Security-Policy: default-src 'none'; sandbox` + `X-Content-Type-Options: nosniff` on `GET /api/v1/organizations/logo`.
+  - Removed duplicate `GET /api/v1/organizations/public` registration from `api/v1/router.py`.
+  - Enforced module RBAC and `Path.is_relative_to()` traversal protection on `/uploads/private/{subfolder}/{filename}` and `/uploads/quotations/{filename}`.
+- **Live Events WS, Frontend Route Guards & SSO Hash Handover (`AUD-039`, `AUD-043`, `AUD-010` — `events/routes.py`, `frontend/src/App.tsx`, `frontend/src/lib/ssoBridge.ts`):**
+  - Failed closed on unmapped WebSocket event channels while honoring `is_super_admin`.
+  - Wrapped all protected routes in `App.tsx` with `<RouteGuard>` matching `nav.ts`.
+  - Moved cross-ERP SSO handover payloads to URL hash fragments (`#sso_handover=`).
+- **Ecosystem Session 401 Storm & DB Log Hygiene (`AUD-046` — `frontend/src/lib/ecosystemSession.ts`, `database/session.py`):**
+  - Recognized local standalone session prefixes (`ylm-sess-`, `ihm-sess-`, `loc-`, `local-`) and halted polling on terminal `401`/`403`/`404` responses.
+  - Suppressed `logger.exception()` stack-trace spam in `get_db_session()` for expected `AppException`, `HTTPException`, and `RequestValidationError` rollbacks.
+- **Startup Worker Ordering & Trash Responsive Scroll (`AUD-050a` — `main.py`, `frontend/src/pages/Trash.tsx`):**
+  - Ordered `bootstrap_default_consumers()` and its commit ahead of background `worker.start()` to eliminate startup transaction races.
+  - Enabled `overflowX: "auto"` on the Trash data table container so right-edge Actions remain accessible on `1280px`/`1366px` screens.

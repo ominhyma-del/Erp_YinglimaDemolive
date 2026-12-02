@@ -175,8 +175,11 @@ async def import_currencys(
 
 
 @router.get("/rates", summary="Get active currency exchange rates")
-async def get_currency_rates_endpoint(request: Request) -> dict:
-    """Fetch all active currency conversion rates against USD."""
+async def get_currency_rates_endpoint(
+    request: Request,
+    _current_user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Fetch all active currency conversion rates against USD (authenticated)."""
     from app.common.currency import get_active_rates
     rates = await get_active_rates()
     return build_success_response(data={"base": "USD", "rates": rates}, request_id=request.state.request_id)
@@ -185,7 +188,7 @@ async def get_currency_rates_endpoint(request: Request) -> dict:
 @router.post("/rates/sync", summary="Synchronize currency rates from Frankfurter/ECB API")
 async def sync_currency_rates_endpoint(
     request: Request,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_any_permission("currency.update", "currency.manage")),
 ) -> dict:
     """Trigger an immediate live sync of exchange rates."""
     from app.common.currency import sync_currency_rates_to_db
