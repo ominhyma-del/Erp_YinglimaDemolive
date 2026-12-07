@@ -16,10 +16,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.notifications.models import Notification, NotificationRule
 from app.notifications.schemas import NotificationRuleUpdate
-from app.rbac.models import RoleAssignmentStatus, UserRole
+from app.rbac.models import Role, RoleAssignmentStatus, UserRole
 from app.users.models import User, UserStatus
 
 logger = logging.getLogger("notifications")
+
+
+def _parse_uuid_list(values: Sequence[Any] | None) -> list[uuid.UUID]:
+    """Parse a sequence of UUID-like values into a deduplicated, order-preserving list."""
+    parsed: list[uuid.UUID] = []
+    seen: set[uuid.UUID] = set()
+    for val in values or []:
+        try:
+            uid = uuid.UUID(str(val))
+        except (ValueError, TypeError):
+            continue
+        if uid not in seen:
+            seen.add(uid)
+            parsed.append(uid)
+    return parsed
 
 
 class NotificationService:
@@ -29,7 +44,61 @@ class NotificationService:
     async def get_rules(db: AsyncSession) -> Sequence[NotificationRule]:
         stmt = select(NotificationRule).order_by(NotificationRule.module, NotificationRule.created_at)
         result = await db.execute(stmt)
-        return result.scalars().all()
+        rules = list(result.scalars().all())
+        if not rules:
+            return rules
+
+        all_role_uuids = _parse_uuid_list(
+            [rid for rule in rules for rid in (rule.role_ids or [])]
+        )
+        all_user_uuids = _parse_uuid_list(
+            [uid for rule in rules for uid in (rule.user_ids or [])]
+        )
+
+        valid_role_set: set[uuid.UUID] = set()
+        if all_role_uuids:
+            role_res = await db.execute(
+                select(Role.id).where(
+                    Role.id.in_(all_role_uuids),
+                    Role.deleted_at.is_(None),
+                )
+            )
+            valid_role_set = set(role_res.scalars().all())
+
+        valid_user_set: set[uuid.UUID] = set()
+        if all_user_uuids:
+            user_res = await db.execute(
+                select(User.id).where(
+                    User.id.in_(all_user_uuids),
+                    User.deleted_at.is_(None),
+                )
+            )
+            valid_user_set = set(user_res.scalars().all())
+
+        changed = False
+        for rule in rules:
+            cleaned_roles = [
+                str(rid)
+                for rid in _parse_uuid_list(rule.role_ids)
+                if rid in valid_role_set
+            ]
+            if cleaned_roles != (rule.role_ids or []):
+                rule.role_ids = cleaned_roles
+                changed = True
+
+            cleaned_users = [
+                str(uid)
+                for uid in _parse_uuid_list(rule.user_ids)
+                if uid in valid_user_set
+            ]
+            if cleaned_users != (rule.user_ids or []):
+                rule.user_ids = cleaned_users
+                changed = True
+
+        if changed:
+            await db.flush()
+
+        return rules
 
     @staticmethod
     async def get_rule_by_key(db: AsyncSession, event_key: str) -> NotificationRule | None:
@@ -46,9 +115,33 @@ class NotificationService:
             return None
 
         if data.role_ids is not None:
-            rule.role_ids = data.role_ids
+            parsed_roles = _parse_uuid_list(data.role_ids)
+            if parsed_roles:
+                res = await db.execute(
+                    select(Role.id).where(
+                        Role.id.in_(parsed_roles),
+                        Role.deleted_at.is_(None),
+                    )
+                )
+                valid_role_set = set(res.scalars().all())
+                rule.role_ids = [str(rid) for rid in parsed_roles if rid in valid_role_set]
+            else:
+                rule.role_ids = []
+
         if data.user_ids is not None:
-            rule.user_ids = data.user_ids
+            parsed_users = _parse_uuid_list(data.user_ids)
+            if parsed_users:
+                res = await db.execute(
+                    select(User.id).where(
+                        User.id.in_(parsed_users),
+                        User.deleted_at.is_(None),
+                    )
+                )
+                valid_user_set = set(res.scalars().all())
+                rule.user_ids = [str(uid) for uid in parsed_users if uid in valid_user_set]
+            else:
+                rule.user_ids = []
+
         if data.is_active is not None:
             rule.is_active = data.is_active
 
@@ -114,35 +207,44 @@ class NotificationService:
         if not rule or not rule.is_active:
             return []
 
-        recipient_ids: set[uuid.UUID] = set()
+        candidate_ids: set[uuid.UUID] = set()
 
         # 1. Parse directly assigned user IDs
-        for uid_str in rule.user_ids or []:
-            try:
-                recipient_ids.add(uuid.UUID(str(uid_str)))
-            except (ValueError, TypeError):
-                pass
+        for uid in _parse_uuid_list(rule.user_ids):
+            candidate_ids.add(uid)
 
-        # 2. Parse mapped role/department IDs and find active member users
-        role_uuids: list[uuid.UUID] = []
-        for rid_str in rule.role_ids or []:
-            try:
-                role_uuids.append(uuid.UUID(str(rid_str)))
-            except (ValueError, TypeError):
-                pass
-
+        # 2. Parse mapped role/department IDs and find active member users of active roles
+        role_uuids = _parse_uuid_list(rule.role_ids)
         if role_uuids:
-            stmt = select(UserRole.user_id).where(
-                UserRole.role_id.in_(role_uuids),
-                UserRole.status == RoleAssignmentStatus.ACTIVE,
+            stmt = (
+                select(UserRole.user_id)
+                .join(Role, Role.id == UserRole.role_id)
+                .where(
+                    UserRole.role_id.in_(role_uuids),
+                    UserRole.status == RoleAssignmentStatus.ACTIVE,
+                    Role.deleted_at.is_(None),
+                )
             )
             res = await db.execute(stmt)
             for r in res.scalars():
-                recipient_ids.add(r)
+                candidate_ids.add(r)
 
-        # 3. Exclude sender so they don't notify themselves
-        if sender_id and sender_id in recipient_ids:
-            recipient_ids.remove(sender_id)
+        # 3. Filter to active, non-deleted users only and exclude sender
+        if sender_id and sender_id in candidate_ids:
+            candidate_ids.remove(sender_id)
+
+        if not candidate_ids:
+            return []
+
+        active_users_res = await db.execute(
+            select(User.id).where(
+                User.id.in_(candidate_ids),
+                User.deleted_at.is_(None),
+                User.is_active.is_(True),
+                User.status == UserStatus.ACTIVE,
+            )
+        )
+        recipient_ids = set(active_users_res.scalars().all())
 
         if not recipient_ids:
             return []

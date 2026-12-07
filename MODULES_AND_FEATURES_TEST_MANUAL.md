@@ -4380,6 +4380,8 @@ A standardized suite of 8 production-grade Excel (`.xlsx`) files is maintained d
 
 | **TC-NT-07** | Mark All As Read | In bell dropdown, click `Mark all as read`. | All notifications are set to read in a single batch; unread badge immediately disappears. |
 
+| **TC-NT-08** | Specific-User Filtering & Stale Pill Removal | Open `/notification-settings`, click `×` on any unwanted `User`/`Unknown / Inactive User` or `user` role pill (or open **Edit** and use **Clear All** / **Remove Unlisted**), assign only `User D`, and trigger the workflow. | Unlisted/inactive IDs are pruned on save; only active assigned `User D` (and active members of assigned roles, excluding sender) receive the notification. |
+
 
 
 ---
