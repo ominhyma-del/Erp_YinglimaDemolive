@@ -43,10 +43,12 @@ from app.core.config import settings
 from app.core.exceptions import UnauthorizedException, ServiceUnavailableException
 from app.federation.erp_main_client import (
     EcosystemSessionError,
+    EcosystemSessionRejected,
     EcosystemSessionUnavailable,
     open_central_session,
     push_password_to_erp_main,
     push_session_signout_to_erp_main,
+    request_exchange_code_from_erp_main,
     verify_ecosystem_session,
 )
 from app.core.responses import build_success_response
@@ -90,10 +92,14 @@ async def login(
     audit_service: AuditService = Depends(get_audit_service),
 ) -> dict:
     """Verify credentials and issue a new token pair, tracked as a new session."""
+    opened: dict = {}
+
     async def _open_central_session(authenticated_user) -> str | None:
         # Only reached AFTER the password was verified here.  ERP_Main decides whether this person may use this ERP and
         # opens the ONE session of this login; None -> a clearly labelled local-only session (never blocks the login).
         info = await open_central_session(authenticated_user.email)
+        if info:
+            opened.update(info)
         return str(info["session_id"]) if info else None
 
     user, access_token, refresh_token = await auth_service.login(
@@ -140,7 +146,13 @@ async def login(
         description="Successful login.",
     )
     request.state.audit_logged = True
-    data = _token_response(access_token, refresh_token, user=profile).model_dump(mode="json")
+    response_model = _token_response(access_token, refresh_token, user=profile)
+    if opened.get("exchange_code") and response_model.session_id == str(opened.get("session_id")):
+        # Lets the browser bind ERP_Main's session cookie without re-checking the password there (the ERP_Main
+        # password may differ from this ERP's).  Single-use, short-lived, bound to this person and session.
+        response_model.central_exchange_code = str(opened["exchange_code"])
+        response_model.central_email = str(opened.get("email") or "") or None
+    data = response_model.model_dump(mode="json")
     return build_success_response(data=data, request_id=request.state.request_id)
 
 
@@ -382,6 +394,14 @@ async def sso_handover_login(
             raise ServiceUnavailableException(
                 "The control plane is not reachable right now. Please try again in a moment."
             ) from exc
+        except EcosystemSessionRejected as exc:
+            # ERP_Main answered but refused THIS ERP's check (service credential / address).  Retrying will not help,
+            # so this is not a 503; the reason tells the administrator exactly what to fix.
+            raise UnauthorizedException(
+                f"ERP_Main refused this ERP's sign-in check, so your session could not be confirmed. {exc.reason}. "
+                "An administrator must make this ERP's ERP_MAIN_SERVICE_CREDENTIAL match ERP_Main "
+                "(run scripts/check_service_credentials.py)."
+            ) from exc
         except EcosystemSessionError as exc:
             raise UnauthorizedException(
                 "Could not confirm your session with ERP_Main. Please try again in a moment."
@@ -468,3 +488,30 @@ async def sso_handover_login(
 
     data = _token_response(access_token, refresh_token, user=profile).model_dump(mode="json")
     return build_success_response(data=data, request_id=request.state.request_id)
+
+
+class EcosystemExchangeCodeRequest(BaseModel):
+    session_id: str | None = None
+
+
+@router.post("/ecosystem-exchange-code", summary="Mint a single-use ERP_Main exchange code for switching")
+async def mint_ecosystem_exchange_code(
+    payload: EcosystemExchangeCodeRequest,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Issue a short-lived single-use exchange_code at ERP_Main for the caller's own central session."""
+    from app.core.exceptions import ForbiddenException
+
+    requested_sid = (payload.session_id or "").strip()
+    token_sid = (current_user.session_id or "").strip()
+    sid = requested_sid or token_sid
+    if not sid or sid.startswith(("loc-", "ihm-sess-", "ylm-sess-", "local-")):
+        raise UnauthorizedException("Only central ecosystem sessions can obtain an exchange code.")
+    if token_sid and sid != token_sid:
+        raise ForbiddenException("Cannot request an exchange code for another session.")
+    code = await request_exchange_code_from_erp_main(sid)
+    return build_success_response(
+        data={"session_id": sid, "exchange_code": code},
+        request_id=request.state.request_id,
+    )

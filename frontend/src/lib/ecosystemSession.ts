@@ -291,6 +291,65 @@ export function broadcastEcosystemEvent(event: { type: "LOGIN" | "LOGOUT"; sessi
  */
 const inflightEstablish = new Map<string, Promise<EcosystemSessionData | null>>();
 
+// Session ids ERP_Main refused to this browser (no session cookie for them).  Kept for the whole tab session in
+// sessionStorage -- not just in memory -- so a page reload does not fire the same doomed 401 again.
+const deadCentralSessionIds = new Set<string>();
+const DEAD_CENTRAL_SIDS_KEY = "ylm_unauth_central_sids";
+
+function readDeadCentralSids(): Set<string> {
+  const merged = new Set(deadCentralSessionIds);
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const raw = sessionStorage.getItem(DEAD_CENTRAL_SIDS_KEY);
+      if (raw) (JSON.parse(raw) as string[]).forEach((sid) => merged.add(sid));
+    }
+  } catch {
+    /* ignore */
+  }
+  return merged;
+}
+
+export function isCentralSessionDead(sessionId?: string | null): boolean {
+  return Boolean(sessionId) && readDeadCentralSids().has(sessionId as string);
+}
+
+export function markCentralSessionDead(sessionId?: string | null): void {
+  if (!sessionId || isLocalStandaloneSessionId(sessionId)) return;
+  deadCentralSessionIds.add(sessionId);
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(DEAD_CENTRAL_SIDS_KEY, JSON.stringify(Array.from(readDeadCentralSids()).slice(-20)));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export function clearCentralSessionDead(sessionId?: string | null): void {
+  if (!sessionId) return;
+  deadCentralSessionIds.delete(sessionId);
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const next = Array.from(readDeadCentralSids()).filter((sid) => sid !== sessionId);
+      if (next.length) sessionStorage.setItem(DEAD_CENTRAL_SIDS_KEY, JSON.stringify(next));
+      else sessionStorage.removeItem(DEAD_CENTRAL_SIDS_KEY);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Test helper: forget every in-memory and per-tab mark. */
+export function resetEcosystemSessionCachesForTests(): void {
+  deadCentralSessionIds.clear();
+  inflightVerify.clear();
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(DEAD_CENTRAL_SIDS_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function establishCentralEcosystemSession(params: {
   email?: string;
   password?: string;
@@ -303,10 +362,13 @@ export async function establishCentralEcosystemSession(params: {
   // that have neither a central existing_session_id nor a password.
   const hasCentralSid = Boolean(
     params.existing_session_id &&
-      !params.existing_session_id.startsWith("ihm-sess-") &&
-      !params.existing_session_id.startsWith("ylm-sess-"),
+    !params.existing_session_id.startsWith("ihm-sess-") &&
+    !params.existing_session_id.startsWith("ylm-sess-"),
   );
   if (!hasCentralSid && !params.password) {
+    return null;
+  }
+  if (!params.password && isCentralSessionDead(params.existing_session_id)) {
     return null;
   }
   const dedupeKey = hasCentralSid ? `sid:${params.existing_session_id}` : "";
@@ -322,11 +384,17 @@ export async function establishCentralEcosystemSession(params: {
         body: JSON.stringify(params),
       });
 
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if ((res.status === 401 || res.status === 403) && !params.password && params.existing_session_id) {
+          markCentralSessionDead(params.existing_session_id);
+        }
+        return null;
+      }
       const body = await res.json();
       const session: EcosystemSessionData = body.data || body;
 
       if (session?.session_id) {
+        clearCentralSessionDead(session.session_id);
         setEcosystemCookie(session);
         broadcastEcosystemEvent({ type: "LOGIN", session });
         return session;
@@ -343,8 +411,6 @@ export async function establishCentralEcosystemSession(params: {
   return run;
 }
 
-const deadCentralSessionIds = new Set<string>();
-
 export function isLocalStandaloneSessionId(sessionId: string | null | undefined): boolean {
   if (!sessionId) return true;
   const s = sessionId.trim();
@@ -360,11 +426,88 @@ export function isLocalStandaloneSessionId(sessionId: string | null | undefined)
 /**
  * Validates whether an ecosystem session is currently active or revoked.
  */
-export async function verifyCentralEcosystemSession(sessionId: string): Promise<{ active: boolean; revoked?: boolean; session?: EcosystemSessionData }> {
+/**
+ * After a direct sign-in on this ERP, ERP_Main opened the session server-to-server, so this browser has no ERP_Main
+ * session cookie yet.  Bind it with the single-use exchange code from the login response -- no password is sent to
+ * ERP_Main (its password may differ from this ERP's), and no ERP_Main dashboard token is issued.  Without the cookie
+ * every later browser-side session check would be refused with 401.
+ */
+export async function bindCentralSessionWithExchangeCode(params: {
+  session_id: string;
+  email: string;
+  exchange_code: string;
+}): Promise<EcosystemSessionData | null> {
+  const apiUrl = getCentralAuthApi();
+  if (!apiUrl || isLocalStandaloneSessionId(params.session_id) || !params.exchange_code) return null;
+  try {
+    const res = await fetch(`${apiUrl}/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ ...params, bind_only: true }),
+    });
+    if (!res.ok) return null;
+    const body = await res.json();
+    const session: EcosystemSessionData | undefined = (body?.data ?? body)?.session;
+    if (!session?.session_id) return null;
+    clearCentralSessionDead(session.session_id);
+    setEcosystemCookie(session);
+    broadcastEcosystemEvent({ type: "LOGIN", session });
+    return session;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mints a fresh single-use exchange_code using ERP_Main's HttpOnly session cookie so switching back to
+ * ERP Dashboard (`ERP_Main`) succeeds without re-entering credentials.
+ */
+export async function requestEcosystemExchangeCode(sessionId: string): Promise<string | null> {
+  const apiUrl = getCentralAuthApi();
+  if (!apiUrl || isLocalStandaloneSessionId(sessionId) || isCentralSessionDead(sessionId)) return null;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+  try {
+    const res = await fetch(`${apiUrl}/exchange-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ session_id: sessionId }),
+      signal: controller?.signal,
+    });
+    if (!res.ok) return null;
+    const body = await res.json();
+    const data = body?.data ?? body;
+    return typeof data?.exchange_code === "string" && data.exchange_code ? data.exchange_code : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+type CentralCheck = { active: boolean; revoked?: boolean; session?: EcosystemSessionData };
+const inflightVerify = new Map<string, Promise<CentralCheck>>();
+
+/**
+ * Validates whether an ecosystem session is currently active or revoked.
+ * Simultaneous callers (session watcher, SSO bridge, app shell) share ONE request per session id.
+ */
+export function verifyCentralEcosystemSession(sessionId: string): Promise<CentralCheck> {
+  const pending = inflightVerify.get(sessionId);
+  if (pending) return pending;
+  const run = verifyCentralEcosystemSessionOnce(sessionId);
+  inflightVerify.set(sessionId, run);
+  run.finally(() => inflightVerify.delete(sessionId));
+  return run;
+}
+
+async function verifyCentralEcosystemSessionOnce(sessionId: string): Promise<CentralCheck> {
   const apiUrl = getCentralAuthApi();
   // Local standalone sessions (ihm-sess-*, loc-*, local-*) are strictly internal to this ERP
   // and must NEVER be queried against ERP_Main or considered revoked (AUD-046).
-  if (isLocalStandaloneSessionId(sessionId) || deadCentralSessionIds.has(sessionId) || !apiUrl) {
+  if (isLocalStandaloneSessionId(sessionId) || isCentralSessionDead(sessionId) || !apiUrl) {
     return { active: true, revoked: false };
   }
 
@@ -381,7 +524,7 @@ export async function verifyCentralEcosystemSession(sessionId: string): Promise<
 
     if (res.status === 401 || res.status === 403 || res.status === 404) {
       // Stop polling ERP_Main for an unrecognized/terminal session ID (eliminates 401/404 storms)
-      deadCentralSessionIds.add(sessionId);
+      markCentralSessionDead(sessionId);
       return { active: true, revoked: false };
     }
     if (!res.ok) {

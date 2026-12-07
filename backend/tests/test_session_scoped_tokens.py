@@ -82,6 +82,24 @@ async def test_login_with_erp_main_available_uses_the_central_session_id(client,
     assert d["session_mode"] == "central" and d["session_id"] == central
 
 
+async def test_login_returns_erp_mains_exchange_code_so_the_browser_can_bind_without_a_password(client, db, monkeypatch):
+    await _person(db)
+    central = str(uuid.uuid4())
+
+    async def _ok(email): return {"session_id": central, "email": email, "exchange_code": "single-use-code"}
+
+    monkeypatch.setattr(auth_routes, "open_central_session", _ok)
+    d = await _login(client)
+    assert d["session_id"] == central
+    assert d["central_exchange_code"] == "single-use-code" and d["central_email"] == "alice@example.com"
+
+
+async def test_a_local_session_carries_no_exchange_code(client, db):
+    await _person(db)
+    d = await _login(client)
+    assert d["session_mode"] == "local" and d.get("central_exchange_code") is None
+
+
 async def test_a_failure_while_opening_the_central_session_never_blocks_the_login(client, db, monkeypatch):
     await _person(db)
 

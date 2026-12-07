@@ -209,7 +209,7 @@ class Settings(BaseSettings):
     )
     JWT_ISSUER: str = "erp-backend"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 365  # 1 year; access tokens stay short and renew through it
 
     @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", mode="after")
     @classmethod
@@ -222,8 +222,8 @@ class Settings(BaseSettings):
     @field_validator("REFRESH_TOKEN_EXPIRE_DAYS", mode="after")
     @classmethod
     def _cap_refresh_token_ttl(cls, v: int) -> int:
-        if v <= 0 or v > 90:
-            return 30
+        if v <= 0 or v > 365:
+            return 365
         return v
 
     # -------------------------------------------------------------------

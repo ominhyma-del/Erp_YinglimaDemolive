@@ -1461,7 +1461,7 @@ export function AppShell({ activeKey, children, pageClassName }: AppShellProps) 
         <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc" }}>
           <div style={{ textAlign: "center" }}>
             <div style={{ width: 36, height: 36, margin: "0 auto 16px", border: "3px solid #e2e8f0", borderTopColor: "#0284c7", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
-            <div style={{ fontSize: 14, color: "#64748b", fontWeight: 500 }}>Checking your session…</div>
+            <div style={{ fontSize: 14, color: "#64748b", fontWeight: 500 }}>ERP loading</div>
           </div>
         </div>
       );

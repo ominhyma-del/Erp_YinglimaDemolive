@@ -181,7 +181,8 @@ async def test_bug011_yinglima_integration_events_handles_unsubscribed_and_malfo
 async def test_bug012_yinglima_access_token_short_lived():
     cfg = Settings(_env_file=None)
     assert cfg.ACCESS_TOKEN_EXPIRE_MINUTES == 30
-    assert cfg.REFRESH_TOKEN_EXPIRE_DAYS == 30
+    assert cfg.REFRESH_TOKEN_EXPIRE_DAYS == 365  # stay signed in 1 year; access tokens renew through it
+    assert Settings(_env_file=None, REFRESH_TOKEN_EXPIRE_DAYS=3650).REFRESH_TOKEN_EXPIRE_DAYS == 365
 
     clamped = Settings(_env_file=None, ACCESS_TOKEN_EXPIRE_MINUTES=5256000)
     assert clamped.ACCESS_TOKEN_EXPIRE_MINUTES == 30

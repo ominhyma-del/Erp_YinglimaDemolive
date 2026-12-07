@@ -94,6 +94,18 @@ class EcosystemSessionUnavailable(EcosystemSessionError):
     """ERP_Main could not be reached or answered with an error: a TEMPORARY problem, safe to retry (HTTP 503 here)."""
 
 
+class EcosystemSessionRejected(EcosystemSessionError):
+    """
+    ERP_Main answered but refused the check itself (e.g. it does not accept this ERP's service credential, or the
+    configured address is not ERP_Main).  A CONFIGURATION problem: retrying will not help, so it is never shown as
+    "temporarily unavailable".  `reason` is safe to show (it never contains a credential).
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 _LAST_GOOD_SESSIONS: dict[str, tuple[float, dict[str, Any]]] = {}
 VERIFY_DIAGNOSTICS: dict[str, Any] = {"ok": None, "at": None, "url": None, "status": None, "error": None, "attempts": 0}
 
@@ -140,6 +152,71 @@ def _client_for_erp_main(timeout: Any) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=timeout)
 
 
+# --- Service credential used toward ERP_Main ---------------------------------------------------------------------
+# This ERP may hold several credentials: ERP_MAIN_SERVICE_CREDENTIAL, its _PREVIOUS value during a rotation, and the
+# older FEDERATION_SERVICE_CREDENTIAL.  ERP_Main accepts only the one(s) configured for THIS ERP, so every call tries
+# them in turn when ERP_Main answers 401 and remembers the one it accepted.  One mismatched value then costs a single
+# extra round trip, instead of breaking every switch into this ERP.
+_ACCEPTED_CREDENTIAL: str | None = None
+
+
+def outbound_erp_main_credentials() -> list[str]:
+    """Credentials this ERP may present to ERP_Main, the one ERP_Main last accepted first.  Never placeholders."""
+    values = (
+        settings.ERP_MAIN_SERVICE_CREDENTIAL,
+        getattr(settings, "ERP_MAIN_SERVICE_CREDENTIAL_PREVIOUS", None),
+        settings.FEDERATION_SERVICE_CREDENTIAL,
+    )
+    out: list[str] = []
+    for value in values:
+        clean = (value or "").strip()
+        if clean and "CHANGE-ME" not in clean and clean not in out:
+            out.append(clean)
+    if _ACCEPTED_CREDENTIAL in out:
+        out.remove(_ACCEPTED_CREDENTIAL)
+        out.insert(0, _ACCEPTED_CREDENTIAL)
+    return out
+
+
+async def send_to_erp_main(
+    http_client: httpx.AsyncClient, method: str, url: str, *, json: Any = None
+) -> httpx.Response:
+    """Send one request to ERP_Main, trying each configured credential until ERP_Main stops answering 401."""
+    global _ACCEPTED_CREDENTIAL
+    candidates = outbound_erp_main_credentials()
+
+    async def _send(headers: dict[str, str] | None) -> httpx.Response:
+        if method.upper() == "GET":
+            return await http_client.get(url, headers=headers)
+        return await http_client.post(url, json=json, headers=headers)
+
+    if not candidates:
+        return await _send(None)
+    response: httpx.Response | None = None
+    for credential in candidates:
+        response = await _send({"Authorization": f"Bearer {credential}", "X-ERP-Key": settings.ERP_KEY})
+        if response.status_code != 401:
+            if response.status_code < 500:
+                _ACCEPTED_CREDENTIAL = credential
+            return response
+    assert response is not None
+    return response
+
+
+def _refusal_reason(response: httpx.Response) -> str:
+    """The human-readable reason in an ERP_Main error reply (never contains a credential)."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    message = (error or {}).get("message") if isinstance(error, dict) else None
+    message = message or body.get("detail") or body.get("message") or ""
+    return str(message)[:200]
+
+
 async def verify_ecosystem_session(
     session_id: str, *, budget_seconds: float | None = None, allow_stale: bool = True
 ) -> dict[str, Any]:
@@ -169,6 +246,9 @@ async def verify_ecosystem_session(
     last_error = "ERP_Main is not configured."
     attempts = 0
     pause = 0.6
+    refused: str | None = None  # ERP_Main answered 401/403: it refuses THIS ERP's check (configuration problem)
+    definite: str | None = None  # some other definite answer (e.g. 404: that address is not ERP_Main)
+    any_retryable = False
 
     while bases and _time.monotonic() < deadline:
         retryable_seen = False
@@ -179,16 +259,12 @@ async def verify_ecosystem_session(
             attempts += 1
             url = f"{base}/global/ecosystem-session/{sid_q}"
             per_try = httpx.Timeout(connect=min(8.0, remaining), read=min(15.0, remaining), write=5.0, pool=5.0)
-            req_headers: dict[str, str] = {}
-            out_cred = settings.get_outbound_service_credential()
-            if out_cred and "CHANGE-ME" not in out_cred:
-                req_headers["Authorization"] = f"Bearer {out_cred}"
-                req_headers["X-ERP-Key"] = settings.ERP_KEY
             try:
                 async with _client_for_erp_main(per_try) as http_client:
-                    response = await http_client.get(url, headers=req_headers)
+                    response = await send_to_erp_main(http_client, "GET", url)
             except httpx.HTTPError as exc:
                 retryable_seen = True
+                any_retryable = True
                 last_error = f"{base}: {type(exc).__name__}: {exc}"[:300]
                 VERIFY_DIAGNOSTICS.update(ok=False, at=_time.time(), url=base, status=None, error=last_error, attempts=attempts)
                 continue
@@ -216,11 +292,28 @@ async def verify_ecosystem_session(
             VERIFY_DIAGNOSTICS.update(ok=False, at=_time.time(), url=base, status=code, error=last_error, attempts=attempts)
             if code in (429, 500, 502, 503, 504):
                 retryable_seen = True
-            # any other code (e.g. 404 = wrong base URL) is a definite answer: try the next candidate only
+                any_retryable = True
+            elif code in (401, 403):
+                reason = _refusal_reason(response) or "no reason given"
+                if not outbound_erp_main_credentials():
+                    reason = "this ERP has no ERP_MAIN_SERVICE_CREDENTIAL configured"
+                refused = f"ERP_Main at {base} answered HTTP {code}: {reason}"
+                last_error = refused[:300]
+                VERIFY_DIAGNOSTICS.update(error=last_error)
+            else:
+                # any other code (e.g. 404 = wrong base URL) is a definite answer: try the next candidate only
+                definite = f"{base} answered HTTP {code} (is ERP_MAIN_API_BASE_URL pointing at ERP_Main?)"
         if not retryable_seen:
             break
         await asyncio.sleep(min(pause, max(deadline - _time.monotonic(), 0)))
         pause = min(pause * 2, 5.0)
+
+    # ERP_Main itself refused this ERP's check, or every address gave a definite non-answer: a configuration problem.
+    # Never "temporarily unavailable", and never papered over with a cached answer.
+    if refused:
+        raise EcosystemSessionRejected(refused)
+    if definite and not any_retryable:
+        raise EcosystemSessionRejected(definite)
 
     if allow_stale:
         hit = _LAST_GOOD_SESSIONS.get(session_id)
@@ -241,15 +334,12 @@ async def push_password_to_erp_main(email: str | None, new_password: str) -> boo
     the local change already succeeded, and sign-in falls back to a central check on every ERP.
     """
     try:
-        creds = settings.get_expected_erp_main_credentials()
-        if not creds or not email or not new_password:
+        if not outbound_erp_main_credentials() or not email or not new_password:
             return False
         url = f"{settings.ERP_MAIN_API_BASE_URL.rstrip('/')}/internal/users/password"
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            response = await http_client.post(
-                url,
-                json={"email": email, "new_password": new_password},
-                headers={"Authorization": f"Bearer {creds[0]}", "X-ERP-Key": settings.ERP_KEY},
+            response = await send_to_erp_main(
+                http_client, "POST", url, json={"email": email, "new_password": new_password}
             )
         return response.status_code == 200
     except Exception:  # never break a successful local password change
@@ -276,10 +366,8 @@ async def push_profile_to_erp_main(email: str | None, display_name: str | None) 
             url = f"{base.rstrip('/')}/internal/users/profile"
             try:
                 async with httpx.AsyncClient(timeout=10.0) as http_client:
-                    response = await http_client.post(
-                        url,
-                        json={"email": clean_email, "display_name": clean_display_name},
-                        headers=headers,
+                    response = await send_to_erp_main(
+                        http_client, "POST", url, json={"email": clean_email, "display_name": clean_display_name}
                     )
                 if response.status_code == 200:
                     return True
@@ -300,13 +388,14 @@ _SESSION_STATE_UNREACHABLE_TTL_SECONDS = 15.0
 
 def _central_configured() -> bool:
     try:
-        return bool(settings.get_expected_erp_main_credentials()) and bool(settings.ERP_MAIN_API_BASE_URL)
+        return bool(outbound_erp_main_credentials()) and bool(settings.ERP_MAIN_API_BASE_URL)
     except Exception:
         return False
 
 
 def _service_headers() -> dict[str, str] | None:
-    creds = settings.get_expected_erp_main_credentials()
+    """Headers with the preferred credential (calls go through `send_to_erp_main`, which falls back on a 401)."""
+    creds = outbound_erp_main_credentials()
     if not creds:
         return None
     return {"Authorization": f"Bearer {creds[0]}", "X-ERP-Key": settings.ERP_KEY}
@@ -330,12 +419,39 @@ async def open_central_session(email: str | None) -> dict[str, Any] | None:
         # to a local-only session.
         timeout = httpx.Timeout(connect=1.5, read=3.0, write=3.0, pool=3.0)
         async with httpx.AsyncClient(timeout=timeout) as http_client:
-            response = await http_client.post(url, json={"email": email}, headers=headers)
+            response = await send_to_erp_main(http_client, "POST", url, json={"email": email})
         if response.status_code != 200:
             return None
         body = response.json()
         data = body.get("data", body) if isinstance(body, dict) else None
         return data if isinstance(data, dict) and data.get("session_id") else None
+    except Exception:
+        return None
+
+
+async def request_exchange_code_from_erp_main(session_id: str) -> str | None:
+    """Mint a single-use exchange_code at ERP_Main server-to-server for switching out of this ERP."""
+    try:
+        headers = _service_headers()
+        sid = (session_id or "").strip()
+        if not headers or not sid or sid.startswith(("loc-", "ihm-sess-", "ylm-sess-", "local-")):
+            return None
+        timeout = httpx.Timeout(connect=1.5, read=3.0, write=3.0, pool=3.0)
+        async with _client_for_erp_main(timeout) as http_client:
+            for base_url in erp_main_api_base_urls():
+                try:
+                    url = f"{base_url}/global/ecosystem-session/exchange-code"
+                    response = await send_to_erp_main(http_client, "POST", url, json={"session_id": sid})
+                    if response.status_code == 200:
+                        body = response.json()
+                        data = body.get("data", body) if isinstance(body, dict) else None
+                        code = data.get("exchange_code") if isinstance(data, dict) else None
+                        return str(code) if code else None
+                    if response.status_code in (401, 403, 404):
+                        return None
+                except httpx.HTTPError:
+                    continue
+        return None
     except Exception:
         return None
 
@@ -354,7 +470,7 @@ async def push_session_signout_to_erp_main(session_id: str) -> bool:
 
         url = f"{settings.ERP_MAIN_API_BASE_URL.rstrip('/')}/internal/sessions/{quote(sid, safe='')}/signout"
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            response = await http_client.post(url, headers=headers)
+            response = await send_to_erp_main(http_client, "POST", url)
         return response.status_code == 200
     except Exception:
         return False

@@ -61,6 +61,10 @@ export interface TokenPair {
   session_id?: string | null;
   /** "central": ERP_Main knows this session (switching ERPs works). "local": this ERP only (fallback). */
   session_mode?: "central" | "local" | null;
+  /** Direct sign-in only: single-use code to bind this browser to the central session (no password re-check). */
+  central_exchange_code?: string | null;
+  /** The email ERP_Main holds the central session under. */
+  central_email?: string | null;
 }
 
 export interface Profile {
@@ -600,4 +604,3 @@ export type SheetRow = Record<string, unknown>;
 
 /** target field key -> source sheet column name (or null for "don't import"). */
 export type ColumnMapping = Record<string, string | null>;
-
