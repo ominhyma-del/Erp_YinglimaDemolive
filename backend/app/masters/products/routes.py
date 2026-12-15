@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +33,7 @@ from app.events.dispatcher import EventDispatcher
 from app.masters.products.dependencies import get_product_service
 from app.masters.products.schemas import ImportSummaryRead, ProductCreate, ProductRead, ProductUpdate
 from app.masters.products.service import ProductService
+from app.planning.ws_manager import refresh_planning_cells_in_background
 from app.masters.products.sync_inhyma import (
     is_inhyma_organization,
     sync_product_to_inhyma,
@@ -304,6 +305,7 @@ async def update_product(
     product_id: uuid.UUID,
     payload: ProductUpdate,
     request: Request,
+    background_tasks: BackgroundTasks,
     service: ProductService = Depends(get_product_service),
     current_user: CurrentUser = Depends(require_any_permission("product.update", "productgallery.delete")),
     audit_service: AuditService = Depends(get_audit_service),
@@ -315,7 +317,7 @@ async def update_product(
         if not set(patch_data.keys()).issubset({"images", "image_url", "images_json"}):
             from app.core.exceptions import ForbiddenException
             raise ForbiddenException("This action requires the 'product.update' permission.")
-    product = await service.update(product_id, **patch_data)
+    product = await service.update(product_id, defer_planning_refresh=True, **patch_data)
     data = ProductRead.model_validate(product).model_dump(mode="json")
     await _record_action(
         audit_service=audit_service,
@@ -334,6 +336,7 @@ async def update_product(
         user_id=current_user.id,
         changes=payload.model_dump(exclude_none=True, mode="json"),
     )
+    background_tasks.add_task(refresh_planning_cells_in_background, "product", product.id)
     # Sync update to Inhyma if Inhyma org selected or already mapped
     if await is_inhyma_organization(
         db, product=product, organization_ids=getattr(payload, "organization_ids", None), organization_id=getattr(payload, "organization_id", None)

@@ -650,4 +650,113 @@ async def test_set_cell_value_updates_status_color_to_blue_when_number_changed()
     assert updated_cell.status_color == PlanningCellStatusColor.BLUE_ORDERED
 
 
+@pytest.mark.asyncio
+async def test_set_cell_value_single_pass_no_n_plus_one_on_many_mum_columns():
+    """
+    Editing a Mum column on a sheet with 48 Mum groups must:
+    1. Avoid per-column get_by_row_and_column N+1 queries (only 1 lookup for the edited cell).
+    2. Populate out_derived_values accurately (including __mum_approval_dates__ and Approval Date).
+    3. Queue notifications into defer_notifications without blocking inline dispatch.
+    """
+    sheet_id = uuid.uuid4()
+    row_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+
+    mock_sheet = PlanningSheet(
+        id=sheet_id, name="Inhyma Mumbai", mum_group_label="Mum",
+        item_source_type=PlanningColumnSourceType.MANUAL,
+    )
+    mock_row = PlanningRow(id=row_id, sheet_id=sheet_id, label="ISL150 Rotery PFS", position=0)
+
+    col_approval = PlanningColumn(
+        id=uuid.uuid4(), sheet_id=sheet_id, name="Approval Date", position=1,
+        data_type=PlanningColumnDataType.TEXT, source_type=PlanningColumnSourceType.MANUAL,
+        is_locked=False,
+    )
+    columns = [col_approval]
+    for i in range(1, 49):
+        columns.append(
+            PlanningColumn(
+                id=uuid.uuid4(), sheet_id=sheet_id, name=f"Mum {i}", position=len(columns) + 1,
+                data_type=PlanningColumnDataType.NUMBER, source_type=PlanningColumnSourceType.MANUAL,
+                enable_status_color=True, is_locked=False,
+            )
+        )
+        columns.append(
+            PlanningColumn(
+                id=uuid.uuid4(), sheet_id=sheet_id, name=f"NO. OF PKG MUM{i}", position=len(columns) + 1,
+                data_type=PlanningColumnDataType.NUMBER, source_type=PlanningColumnSourceType.FORMULA,
+                is_locked=True,
+            )
+        )
+
+    col_mum48 = next(c for c in columns if c.name == "Mum 48")
+    now = datetime.now(timezone.utc)
+    cell_mum48 = PlanningCell(
+        id=uuid.uuid4(), row_id=row_id, column_id=col_mum48.id, value=None,
+        status_color=None, created_at=now, updated_at=now,
+    )
+
+    mock_sheet_repo = AsyncMock()
+    mock_sheet_repo.get_by_id.return_value = mock_sheet
+    col_by_id = {c.id: c for c in columns}
+    mock_col_repo = AsyncMock()
+    mock_col_repo.get_by_id.side_effect = lambda cid: col_by_id.get(cid)
+    mock_col_repo.list_for_sheet.return_value = columns
+    mock_row_repo = AsyncMock()
+    mock_row_repo.get_by_id.return_value = mock_row
+
+    mock_cell_repo = AsyncMock()
+    mock_cell_repo.get_by_row_and_column.return_value = cell_mum48
+    mock_cell_repo.list_for_rows.return_value = [cell_mum48]
+
+    async def update_cell(c, **kwargs):
+        for k, v in kwargs.items():
+            setattr(c, k, v)
+        return c
+
+    mock_cell_repo.update.side_effect = update_cell
+
+    mock_change_log_repo = AsyncMock()
+    mock_change_log_repo.list_for_cell.return_value = []
+    mock_change_log_repo.list_for_row.return_value = []
+
+    service = PlanningService(
+        sheet_repository=mock_sheet_repo,
+        row_repository=mock_row_repo,
+        column_repository=mock_col_repo,
+        cell_repository=mock_cell_repo,
+        status_tag_repository=AsyncMock(),
+        change_log_repository=mock_change_log_repo,
+        audit_service=AsyncMock(),
+        column_role_lock_repository=AsyncMock(),
+    )
+
+    deferred: list[dict] = []
+    derived: dict = {}
+    updated = await service.set_cell_value(
+        sheet_id,
+        row_id,
+        col_mum48.id,
+        value="54",
+        user_id=user_id,
+        username="admin",
+        user_permissions=frozenset(["planning.cell.edit", "planning.view"]),
+        defer_notifications=deferred,
+        out_derived_values=derived,
+    )
+
+    assert updated.value == "54"
+    assert updated.status_color == PlanningCellStatusColor.BLUE_ORDERED
+    # Must NOT do N+1 per-column get_by_row_and_column lookups across the 48 Mum + 48 formula columns
+    assert mock_cell_repo.get_by_row_and_column.await_count == 1
+    # Derived approval dates & Approval Date column populated in the single pass
+    assert "48" in derived["__mum_approval_dates__"]
+    assert derived[str(col_approval.id)] == derived["__mum_approval_dates__"]["48"]
+    # Both notifications deferred for background dispatch
+    event_keys = {n["event_key"] for n in deferred}
+    assert event_keys == {"shipment_status_ordered", "shipment_requirement_raised"}
+
+
+
 

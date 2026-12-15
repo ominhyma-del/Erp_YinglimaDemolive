@@ -12,7 +12,7 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, WebSocket, WebSocketDisconnect, status
 
 from app.auth.dependencies import get_auth_service
 from app.auth.service import AuthService, CurrentUser
@@ -193,6 +193,25 @@ def _parse_search_query_param(search: str | None) -> list[ColumnSearchFilter] | 
             )
         )
     return filters
+
+
+async def _dispatch_deferred_notifications(notifications: list[dict[str, Any]]) -> None:
+    """Dispatch planning notifications in a dedicated background session after the HTTP write commits."""
+    if not notifications:
+        return
+    try:
+        from app.database.engine import get_sessionmaker
+        from app.notifications.service import NotificationService
+
+        async with get_sessionmaker()() as db:
+            for payload in notifications:
+                try:
+                    await NotificationService.dispatch_event(db, **payload)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Failed to dispatch deferred planning notification {payload.get('event_key')}: {exc}")
+            await db.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed to run deferred planning notification background task.")
 
 
 async def _broadcast(
@@ -1358,6 +1377,7 @@ async def set_cell_value(
     column_id: uuid.UUID,
     payload: PlanningCellValueUpdate,
     request: Request,
+    background_tasks: BackgroundTasks,
     service: PlanningService = Depends(get_planning_service),
     # Coarse gate: let through anyone with the general planning.cell.edit
     # OR either of the two column-specific permissions. The FINE-GRAINED
@@ -1369,47 +1389,30 @@ async def set_cell_value(
         require_any_permission("planning.cell.edit", "planning.textyn.edit", "planning.approvaldate.edit")
     ),
 ) -> dict:
+    deferred_notifications: list[dict[str, Any]] = []
+    derived: dict[str, Any] = {}
     cell = await service.set_cell_value(
         sheet_id, row_id, column_id, value=payload.value, user_id=current_user.id, username=_actor_display_name(current_user),
         user_permissions=current_user.permissions,
+        defer_notifications=deferred_notifications,
+        out_derived_values=derived,
     )
     data = PlanningCellRead.model_validate(cell).model_dump(mode="json")
     data["display_value"] = cell.value  # only MANUAL columns reach here; locked columns are rejected earlier
-    # This is a real, directly-typed value (this endpoint IS the "someone
-    # typed into a cell" path), never a backend auto-fill -- explicit
-    # False so the frontend's hidden-column-aware Approval Date override
-    # never mistakes a value the person just typed for an auto-computed one.
     data["is_auto_approval_date"] = False
-    # Recompute every FORMULA column on this row (e.g. NO. OF PKG / TOTAL
-    # WEIGHT / TOTAL CBM columns that reference the Mum column just typed
-    # into), plus the Approval Date column's auto-computed date. Included
-    # in BOTH the broadcast to other tabs AND this response: the acting
-    # user's own tab is deliberately excluded from receiving its own
-    # broadcast (see _broadcast's exclude_user_id), so without this in the
-    # direct response, the person who actually typed the value would see
-    # their own derived columns (Approval Date, formula totals) go stale
-    # until their next manual reload -- everyone else gets it live via
-    # the socket, but the actor themselves would not.
-    #
-    # The cell's own write above has ALREADY COMMITTED by this point, so a
-    # failure recomputing these secondary display values must not turn a
-    # successful save into a failed response -- that would make the
-    # frontend's optimistic-save retry logic think the value never
-    # reached the server (and retry) when it actually did. Degrade to "no
-    # derived values this round-trip" instead; the next full grid load (or
-    # another tab's own edit) recomputes them correctly regardless, since
-    # nothing here is ever persisted from this dict -- it's a live,
-    # recompute-on-every-read value same as everywhere else in this file.
-    try:
-        derived = await service.get_row_formula_display_values(sheet_id, row_id)
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "Failed to recompute derived cell values after a successful write; the write itself is unaffected.",
-            extra={"sheet_id": str(sheet_id), "row_id": str(row_id), "column_id": str(column_id)},
-        )
-        derived = {}
+    if not derived:
+        try:
+            derived = await service.get_row_formula_display_values(sheet_id, row_id)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "Failed to recompute derived cell values after a successful write; the write itself is unaffected.",
+                extra={"sheet_id": str(sheet_id), "row_id": str(row_id), "column_id": str(column_id)},
+            )
+            derived = {}
     payload_out = {"cell": data, "row_id": str(row_id), "derived_values": derived}
     await _broadcast(sheet_id, "cell_value_changed", payload_out, current_user=current_user, service=service)
+    if deferred_notifications:
+        background_tasks.add_task(_dispatch_deferred_notifications, deferred_notifications)
     return build_success_response(
         data={"cell": data, "derived_values": derived}, request_id=request.state.request_id, message="Cell updated."
     )
@@ -1422,6 +1425,7 @@ async def set_cell_status(
     column_id: uuid.UUID,
     payload: PlanningCellStatusUpdate,
     request: Request,
+    background_tasks: BackgroundTasks,
     service: PlanningService = Depends(get_planning_service),
     # Coarse gate: let through anyone with the general planning.cell.edit OR
     # either color-specific permission. Which color the request is actually
@@ -1440,6 +1444,7 @@ async def set_cell_status(
     manufacturer), green (purchased), or a custom admin-defined color.
     Send ``status_color: null`` to clear the tag.
     """
+    deferred_notifications: list[dict[str, Any]] = []
     cell = await service.set_cell_status(
         sheet_id,
         row_id,
@@ -1449,9 +1454,12 @@ async def set_cell_status(
         user_id=current_user.id,
         username=_actor_display_name(current_user),
         user_permissions=current_user.permissions,
+        defer_notifications=deferred_notifications,
     )
     data = PlanningCellRead.model_validate(cell).model_dump(mode="json")
     await _broadcast(sheet_id, "cell_status_changed", {"cell": data, "row_id": str(row_id)}, current_user=current_user, service=service)
+    if deferred_notifications:
+        background_tasks.add_task(_dispatch_deferred_notifications, deferred_notifications)
     return build_success_response(data=data, request_id=request.state.request_id, message="Cell status updated.")
 
 

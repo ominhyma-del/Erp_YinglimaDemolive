@@ -3,7 +3,7 @@
 **System:** Yinglima_ERP  
 **Module:** Inquiries & Quotation Lifecycle (`/inquiries`)  
 **Status:** Active / Production Ready  
-**Last Updated:** 2026-10-12  
+**Last Updated:** 2026-12-10  
 
 ---
 
@@ -160,3 +160,8 @@ To prevent shipping delays, customs rejections, or port demurrage when exporting
   - Built outbound RFQ links from trusted `settings.FRONTEND_URL` (ignoring untrusted `Origin` headers) and validated `quote_url` origin and registered supplier recipient emails in manual RFQ sends.
 - **Mutually Exclusive KPI & Tab Filters (`AUD-049` — `frontend/src/pages/Inquiries.tsx`):**
   - Updated Inquiries KPI buckets and tab filters so `Pending` (proposed only), `Ongoing` (partial only), and `Completed` (fully approved) are mutually exclusive and sum cleanly to `Total Order`.
+
+---
+
+## UI Header Cleanup (2026-12-10)
+- **Company-Wise Inquiries Header (`frontend/src/pages/Inquiries.tsx`):** Removed the muted helper subtitle (`Select a buyer company to see its consignments (e.g. FB1, FB2, ING1…).`) beneath the `Inquiries — Company Wise` heading for a cleaner header layout.

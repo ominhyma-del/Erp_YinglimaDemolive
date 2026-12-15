@@ -216,3 +216,7 @@ When changing a cell's status tag (e.g. from Blue to Red Requirement), rapid dou
   - Wrapped `/planning` in `<RouteGuard permission="planning.view">` so unauthorized users immediately see `/403` without mounting the grid or firing unauthorized REST/WS requests.
 - **Single-Line Stuffing Date Badge (`AUD-050a` — `frontend/src/pages/Planning.tsx`):**
   - Applied `whiteSpace: "nowrap"`, `overflow: "hidden"`, `textOverflow: "ellipsis"` on column Stuffing Date pills so dates like `14.05.2026` no longer wrap mid-year.
+- **Fast Single-Pass Cell Value & Status Saves (`backend/app/planning/service.py`, `backend/app/planning/routes.py`):**
+  - Eliminated N+1 per-column `get_by_row_and_column` loops in `get_mum_group_approval_dates_for_row` and `recompute_and_store_cell`, skipped redundant DB `UPDATE`s on unchanged formula cells, added per-call linked-record and `mum_group_label` caching in `compute_cell_display_value`, and short-circuited `_compute_mum_derived_value` when a Mum column is blank.
+  - Eliminated duplicate full-row formula recomputation in `PUT /planning/sheets/{id}/rows/{row_id}/columns/{col_id}/value` by returning `out_derived_values` from `set_cell_value`'s single `recompute_and_store_row` pass and reusing prefetched row/column/cell objects in `set_cell_status`.
+  - Moved `shipment_requirement_raised` and `shipment_status_ordered` notification dispatch into FastAPI `BackgroundTasks` (`_dispatch_deferred_notifications`) with a dedicated DB session after commit so cell saves return immediately without losing notification delivery.

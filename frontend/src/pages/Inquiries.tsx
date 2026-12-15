@@ -756,9 +756,6 @@ function CompaniesView({
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: "10px" }}>
         <div>
           <h1 className="page-title">Inquiries — Company Wise</h1>
-          <p className="muted" style={{ margin: "4px 0 0 0" }}>
-            Select a buyer company to see its consignments (e.g. FB1, FB2, ING1…).
-          </p>
         </div>
 
         <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>

@@ -2535,6 +2535,8 @@ class PlanningService:
         prefetched_sibling_columns: Any = _UNSET,
         prefetched_row_cells: Any = _UNSET,
         row_linked_record_id: Any = _UNSET,
+        prefetched_record_cache: dict[tuple[str, uuid.UUID], Any] | None = None,
+        prefetched_mum_label: Any = _UNSET,
     ) -> str | None:
         """
         Return the effective display value for one cell, computing it live for non-manual columns.
@@ -2596,9 +2598,13 @@ class PlanningService:
                 return None
             if prefetched_record is not _UNSET:
                 record = prefetched_record
+            elif prefetched_record_cache is not None and (column.source_module or "", effective_record_id) in prefetched_record_cache:
+                record = prefetched_record_cache[(column.source_module or "", effective_record_id)]
             else:
                 repository = module.repository_factory(self.cell_repository.session)
                 record = await repository.get_by_id(effective_record_id)
+                if prefetched_record_cache is not None:
+                    prefetched_record_cache[(column.source_module or "", effective_record_id)] = record
             if record is None:
                 return None
             value = module.value_getter(record, column.source_field or "")
@@ -2649,7 +2655,11 @@ class PlanningService:
 
             # Fixed formula, never the admin-typed formula_expression text --
             # see is_fixed_mum_derived_column's module-level docstring.
-            mum_label = await self._get_mum_group_label(column.sheet_id)
+            mum_label = (
+                prefetched_mum_label
+                if prefetched_mum_label is not _UNSET
+                else await self._get_mum_group_label(column.sheet_id)
+            )
             mum_derived = _mum_derived_kind_and_group(column.name, label=mum_label)
             if mum_derived is not None:
                 return await self._compute_mum_derived_value(
@@ -2660,6 +2670,7 @@ class PlanningService:
                     prefetched_sibling_columns=prefetched_sibling_columns,
                     prefetched_row_cells=prefetched_row_cells,
                     row_linked_record_id=row_linked_record_id,
+                    prefetched_record_cache=prefetched_record_cache,
                 )
 
             if not column.formula_expression:
@@ -2704,6 +2715,8 @@ class PlanningService:
                     prefetched_sibling_columns=sibling_columns,
                     prefetched_row_cells=cells_by_column_id,
                     row_linked_record_id=row_linked_record_id,
+                    prefetched_record_cache=prefetched_record_cache,
+                    prefetched_mum_label=mum_label,
                 )
                 if raw_value is None:
                     continue
@@ -2727,6 +2740,8 @@ class PlanningService:
         prefetched_sibling_columns: Any = _UNSET,
         prefetched_row_cells: Any = _UNSET,
         row_linked_record_id: Any = _UNSET,
+        prefetched_record_cache: dict[tuple[str, uuid.UUID], Any] | None = None,
+        prefetched_mum_label: Any = _UNSET,
     ) -> PlanningCell | None:
         """
         Recompute one (row, column) cell's effective value ONCE, right now,
@@ -2760,16 +2775,26 @@ class PlanningService:
         if column.source_type == PlanningColumnSourceType.MANUAL:
             return None
 
+        existing_cell_hint = (
+            prefetched_row_cells.get(column.id)
+            if isinstance(prefetched_row_cells, dict)
+            else None
+        )
         display_value = await self.compute_cell_display_value(
             column,
-            None,
+            existing_cell_hint,
             row_id=row_id,
             prefetched_sibling_columns=prefetched_sibling_columns,
             prefetched_row_cells=prefetched_row_cells,
             row_linked_record_id=row_linked_record_id,
+            prefetched_record_cache=prefetched_record_cache,
+            prefetched_mum_label=prefetched_mum_label,
         )
 
-        existing = await self.cell_repository.get_by_row_and_column(row_id, column.id)
+        if isinstance(prefetched_row_cells, dict):
+            existing = prefetched_row_cells.get(column.id)
+        else:
+            existing = await self.cell_repository.get_by_row_and_column(row_id, column.id)
         if display_value is None:
             # Nothing to store. If a cell row already exists (e.g. its
             # source record was deleted/unlinked since the last
@@ -2782,10 +2807,13 @@ class PlanningService:
             return existing
 
         if existing is not None:
-            await self.cell_repository.update(existing, value=display_value)
+            if existing.value != display_value:
+                await self.cell_repository.update(existing, value=display_value)
             return existing
 
         created = await self.cell_repository.create(row_id=row_id, column_id=column.id, value=display_value)
+        if isinstance(prefetched_row_cells, dict):
+            prefetched_row_cells[column.id] = created
         return created
 
     async def recompute_and_store_row(
@@ -2794,6 +2822,11 @@ class PlanningService:
         row_id: uuid.UUID,
         *,
         columns: Any = _UNSET,
+        prefetched_row: Any = _UNSET,
+        prefetched_sheet: Any = _UNSET,
+        prefetched_row_cells: Any = _UNSET,
+        prefetched_mum_label: Any = _UNSET,
+        out_display_values: dict[uuid.UUID, str | None] | None = None,
     ) -> None:
         """
         Recompute and persist EVERY non-MANUAL column's cell for one row.
@@ -2813,21 +2846,34 @@ class PlanningService:
             if (prefetched_sibling_columns := columns) is not _UNSET
             else await self.column_repository.list_for_sheet(sheet_id)
         )
-        row_cells = await self.cell_repository.list_for_rows([row_id])
-        cells_by_column_id = {rc.column_id: rc for rc in row_cells}
-        row = await self.row_repository.get_by_id(row_id)
+        if isinstance(prefetched_row_cells, dict):
+            cells_by_column_id = prefetched_row_cells
+        else:
+            row_cells = await self.cell_repository.list_for_rows([row_id])
+            cells_by_column_id = {rc.column_id: rc for rc in row_cells}
+        row = prefetched_row if prefetched_row is not _UNSET else await self.row_repository.get_by_id(row_id)
         row_linked_record_id = row.linked_record_id if row is not None else None
+        mum_label = (
+            prefetched_mum_label
+            if prefetched_mum_label is not _UNSET
+            else await self._get_mum_group_label(sheet_id)
+        )
+        record_cache: dict[tuple[str, uuid.UUID], Any] = {}
 
         for column in sibling_columns:
             if column.source_type == PlanningColumnSourceType.MANUAL:
                 continue
-            await self.recompute_and_store_cell(
+            updated_cell = await self.recompute_and_store_cell(
                 column,
                 row_id=row_id,
                 prefetched_sibling_columns=sibling_columns,
                 prefetched_row_cells=cells_by_column_id,
                 row_linked_record_id=row_linked_record_id,
+                prefetched_record_cache=record_cache,
+                prefetched_mum_label=mum_label,
             )
+            if out_display_values is not None:
+                out_display_values[column.id] = updated_cell.value if updated_cell is not None else None
 
         # ITEM itself isn't a PlanningColumn (its config lives on the
         # sheet, its computed value is stored in PlanningRow.label, not a
@@ -2836,7 +2882,7 @@ class PlanningService:
         # non-MANUAL one, so it needs refreshing here too whenever the
         # rest of the row does.
         if row is not None:
-            sheet = await self.get_sheet_or_raise(sheet_id)
+            sheet = prefetched_sheet if prefetched_sheet is not _UNSET else await self.get_sheet_or_raise(sheet_id)
             if sheet.item_source_type != PlanningColumnSourceType.MANUAL:
                 new_label = await self.compute_row_item_display(sheet, row)
                 if new_label and new_label != row.label:
@@ -3079,6 +3125,7 @@ class PlanningService:
         prefetched_sibling_columns: Any = _UNSET,
         prefetched_row_cells: Any = _UNSET,
         row_linked_record_id: Any = _UNSET,
+        prefetched_record_cache: dict[tuple[str, uuid.UUID], Any] | None = None,
     ) -> str | None:
         """
         Compute one of the three fixed Mum-derived totals for one row.
@@ -3162,6 +3209,8 @@ class PlanningService:
                 prefetched_sibling_columns=sibling_columns,
                 prefetched_row_cells=cells_by_column_id,
                 row_linked_record_id=row_linked_record_id,
+                prefetched_record_cache=prefetched_record_cache,
+                prefetched_mum_label=label,
             )
             if raw is None:
                 return None
@@ -3171,8 +3220,10 @@ class PlanningService:
                 return None
 
         mum_value = await _numeric_value(mum_col)
+        if mum_value is None:
+            return None
         pkg_qty = await _numeric_value(pkg_qty_col)
-        if mum_value is None or pkg_qty is None or pkg_qty == 0:
+        if pkg_qty is None or pkg_qty == 0:
             return None
         pkg_count = mum_value / pkg_qty
 
@@ -3221,18 +3272,18 @@ class PlanningService:
         columns = await self.column_repository.list_for_sheet(sheet_id)
         row_cells = await self.cell_repository.list_for_rows([row_id])
         cells_by_column_id = {rc.column_id: rc for rc in row_cells}
-        mum_approval_dates = await self.get_mum_group_approval_dates_for_row(sheet_id, row_id)
-        result: dict[str, Any] = {"__mum_approval_dates__": {str(k): v for k, v in mum_approval_dates.items()}}
-        # Needed so LINKED_LOOKUP columns whose OWN cell was never
-        # explicitly linked (e.g. Supplier Name / City / PKG QTY on a row
-        # created via "Load More Products") still resolve here too --
-        # otherwise a live patch after editing one cell would show these
-        # columns blank even though a full grid reload (which does have
-        # this fallback -- see get_grid in routes.py) would show them
-        # correctly, a confusing inconsistency between the two paths.
         row = await self._get_row_or_raise(sheet_id, row_id)
         sheet = await self.get_sheet_or_raise(sheet_id)
-        mum_label = await self._get_mum_group_label(sheet_id)
+        mum_label = (sheet.mum_group_label or "").strip() or "Mum"
+        mum_approval_dates = await self.get_mum_group_approval_dates_for_row(
+            sheet_id,
+            row_id,
+            prefetched_columns=columns,
+            prefetched_row_cells=cells_by_column_id,
+            prefetched_mum_label=mum_label,
+        )
+        result: dict[str, Any] = {"__mum_approval_dates__": {str(k): v for k, v in mum_approval_dates.items()}}
+        record_cache: dict[tuple[str, uuid.UUID], Any] = {}
         for column in columns:
             is_approval_date = column.name.strip().lower() == "approval date"
             is_remarks = bool(re.match(rf"^{re.escape(mum_label)}\s*\d+\s*remarks$", column.name.strip(), re.IGNORECASE))
@@ -3246,25 +3297,15 @@ class PlanningService:
                     mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None
                 )
             else:
-                # Always pass the row's real linked_record_id through, not
-                # just when column.source_module matches the sheet's ITEM
-                # module -- that guard makes sense for a LINKED_LOOKUP
-                # column reading its OWN field, but a FORMULA column (e.g.
-                # the fixed NO. OF PKG/TOTAL WEIGHT/TOTAL CBM totals) has
-                # no source_module of its own at all, so
-                # `column.source_module == sheet.item_source_module` is
-                # always False for it -- that previously forced this to
-                # None (a real "not linked" signal, not merely "omitted"),
-                # which suppressed the SAME fallback for every LINKED_LOOKUP
-                # column nested INSIDE the formula (PKG QTY, UNIT
-                # WEIGHT/PKG, CBM/PKG) even when those columns display
-                # correctly as their own top-level cells. The module match
-                # is still correctly re-applied at the point each of those
-                # nested lookups actually resolves a record (see
-                # compute_cell_display_value's LINKED_LOOKUP branch), so
-                # there's nothing to guard against here.
                 result[str(column.id)] = await self.compute_cell_display_value(
-                    column, cell, row_id=row_id, row_linked_record_id=row.linked_record_id
+                    column,
+                    cell,
+                    row_id=row_id,
+                    prefetched_sibling_columns=columns,
+                    prefetched_row_cells=cells_by_column_id,
+                    row_linked_record_id=row.linked_record_id,
+                    prefetched_record_cache=record_cache,
+                    prefetched_mum_label=mum_label,
                 )
         return result
 
@@ -3395,6 +3436,8 @@ class PlanningService:
         user_id: uuid.UUID,
         username: str,
         user_permissions: "frozenset[str] | set[str] | None" = None,
+        defer_notifications: list[dict[str, Any]] | None = None,
+        out_derived_values: dict[str, Any] | None = None,
     ) -> PlanningCell:
         row = await self._get_row_or_raise(sheet_id, row_id)
         column = await self._get_column_or_raise(sheet_id, column_id)
@@ -3497,6 +3540,7 @@ class PlanningService:
                 description=f"Changed '{row.label}' / '{column.name}' from {old_value!r} to {value!r}.",
             )
             # If written 0 or removed number: clear status, store blank, and clear any group remarks
+            sibling_columns_cache: Any = _UNSET
             if is_mum_col:
                 if is_zero_or_blank:
                     try:
@@ -3510,11 +3554,17 @@ class PlanningService:
                             username=username,
                             user_permissions=user_permissions,
                             check_permissions=False,
+                            prefetched_row=row,
+                            prefetched_column=column,
+                            prefetched_cell=cell,
+                            prefetched_mum_label=mum_label,
+                            defer_notifications=defer_notifications,
                         )
                     except (BadRequestException, ForbiddenException):
                         pass
                     mum_num = mum_num_from_column_name(column.name, label=mum_label)
                     sibling_columns = await self.column_repository.list_for_sheet(sheet_id)
+                    sibling_columns_cache = sibling_columns
                     if mum_num is not None:
                         remarks_col = next(
                             (
@@ -3530,7 +3580,9 @@ class PlanningService:
                                 await self.cell_repository.update(remarks_cell, value=None, updated_by=user_id)
 
                     # Check if any Mum group has an active number remaining on this row; if none, clear auto Approval Date
-                    remaining_mum_dates = await self.get_mum_group_approval_dates_for_row(sheet_id, row_id)
+                    remaining_mum_dates = await self.get_mum_group_approval_dates_for_row(
+                        sheet_id, row_id, prefetched_columns=sibling_columns, prefetched_mum_label=mum_label
+                    )
                     if not remaining_mum_dates:
                         approval_col = next((c for c in sibling_columns if c.name.strip().lower() == "approval date"), None)
                         if approval_col:
@@ -3549,6 +3601,11 @@ class PlanningService:
                             username=username,
                             user_permissions=user_permissions,
                             check_permissions=False,
+                            prefetched_row=row,
+                            prefetched_column=column,
+                            prefetched_cell=cell,
+                            prefetched_mum_label=mum_label,
+                            defer_notifications=defer_notifications,
                         )
                     except (BadRequestException, ForbiddenException):
                         pass
@@ -3565,29 +3622,79 @@ class PlanningService:
                             username=username,
                             user_permissions=user_permissions,
                             check_permissions=False,
+                            prefetched_row=row,
+                            prefetched_column=column,
+                            prefetched_cell=cell,
+                            prefetched_mum_label=mum_label,
+                            defer_notifications=defer_notifications,
                         )
                     except (BadRequestException, ForbiddenException):
                         pass
 
-            await self.recompute_and_store_row(sheet_id, row_id)
+            sheet_for_row = await self.get_sheet_or_raise(sheet_id)
+            if sibling_columns_cache is _UNSET:
+                sibling_columns_cache = await self.column_repository.list_for_sheet(sheet_id)
+            row_cells_list = await self.cell_repository.list_for_rows([row_id])
+            cells_by_col_id = {rc.column_id: rc for rc in row_cells_list}
+            cells_by_col_id[column_id] = cell
+            computed_display_values: dict[uuid.UUID, str | None] = {}
+            await self.recompute_and_store_row(
+                sheet_id,
+                row_id,
+                columns=sibling_columns_cache,
+                prefetched_row=row,
+                prefetched_sheet=sheet_for_row,
+                prefetched_row_cells=cells_by_col_id,
+                prefetched_mum_label=mum_label,
+                out_display_values=computed_display_values if out_derived_values is not None else None,
+            )
+
+            if out_derived_values is not None:
+                mum_approval_dates = await self.get_mum_group_approval_dates_for_row(
+                    sheet_id,
+                    row_id,
+                    prefetched_columns=sibling_columns_cache,
+                    prefetched_row_cells=cells_by_col_id,
+                    prefetched_mum_label=mum_label,
+                )
+                out_derived_values["__mum_approval_dates__"] = {str(k): v for k, v in mum_approval_dates.items()}
+                for col in sibling_columns_cache:
+                    is_appr = col.name.strip().lower() == "approval date"
+                    is_rem = bool(re.match(rf"^{re.escape(mum_label)}\s*\d+\s*remarks$", col.name.strip(), re.IGNORECASE))
+                    if col.source_type == PlanningColumnSourceType.MANUAL and not is_appr and not is_rem:
+                        continue
+                    if is_rem:
+                        rem_cell = cells_by_col_id.get(col.id)
+                        out_derived_values[str(col.id)] = rem_cell.value if rem_cell else None
+                    elif is_appr:
+                        out_derived_values[str(col.id)] = (
+                            mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None
+                        )
+                    else:
+                        out_derived_values[str(col.id)] = computed_display_values.get(col.id)
 
             if value is not None and value.strip() and not is_test_yn_column and not is_approval_date_column:
-                try:
-                    from app.notifications.service import NotificationService
-                    sheet = await self.sheet_repository.get_by_id(sheet_id)
-                    sheet_name = sheet.name if sheet else "Shipment Sheet"
-                    item_name = row.label or "Item"
-                    col_name = column.name or "Requirement"
-                    await NotificationService.dispatch_event(
-                        self.sheet_repository.session,
-                        event_key="shipment_requirement_raised",
-                        title=f"Requirement Added: {value} pcs - {item_name}",
-                        message=f"{username} entered {value} in column '{col_name}' for item '{item_name}' on sheet '{sheet_name}'.",
-                        link=f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
-                        sender_id=user_id,
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to dispatch shipment_requirement_raised notification: {e}")
+                sheet_name = sheet_for_row.name if sheet_for_row else "Shipment Sheet"
+                item_name = row.label or "Item"
+                col_name = column.name or "Requirement"
+                notif_payload = {
+                    "event_key": "shipment_requirement_raised",
+                    "title": f"Requirement Added: {value} pcs - {item_name}",
+                    "message": f"{username} entered {value} in column '{col_name}' for item '{item_name}' on sheet '{sheet_name}'.",
+                    "link": f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
+                    "sender_id": user_id,
+                }
+                if defer_notifications is not None:
+                    defer_notifications.append(notif_payload)
+                else:
+                    try:
+                        from app.notifications.service import NotificationService
+                        await NotificationService.dispatch_event(
+                            self.sheet_repository.session,
+                            **notif_payload,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to dispatch shipment_requirement_raised notification: {e}")
 
         return cell
 
@@ -3603,6 +3710,11 @@ class PlanningService:
         username: str,
         user_permissions: "frozenset[str] | set[str] | None" = None,
         check_permissions: bool = True,
+        prefetched_row: Any = _UNSET,
+        prefetched_column: Any = _UNSET,
+        prefetched_cell: Any = _UNSET,
+        prefetched_mum_label: Any = _UNSET,
+        defer_notifications: list[dict[str, Any]] | None = None,
     ) -> PlanningCell:
         """
         Attach/clear a CRM-style status tag on any cell (admin's choice of cell, not restricted to a fixed column).
@@ -3611,8 +3723,8 @@ class PlanningService:
         ``custom_status_tag_id`` pointing at an admin-defined
         :class:`~app.planning.models.PlanningStatusTag`.
         """
-        row = await self._get_row_or_raise(sheet_id, row_id)
-        column = await self._get_column_or_raise(sheet_id, column_id)
+        row = prefetched_row if prefetched_row is not _UNSET else await self._get_row_or_raise(sheet_id, row_id)
+        column = prefetched_column if prefetched_column is not _UNSET else await self._get_column_or_raise(sheet_id, column_id)
 
         if check_permissions:
             await self.check_column_role_lock(column_id, user_id=user_id)
@@ -3634,7 +3746,11 @@ class PlanningService:
                     if "planning.cell.edit" not in user_permissions:
                         raise ForbiddenException("This action requires the 'planning.cell.edit' permission.")
 
-        mum_label = await self._get_mum_group_label(sheet_id)
+        mum_label = (
+            prefetched_mum_label
+            if prefetched_mum_label is not _UNSET
+            else await self._get_mum_group_label(sheet_id)
+        )
         is_mum_col = _is_pure_mum_column(column.name, label=mum_label)
         if is_mum_col and not column.enable_status_color:
             column = await self.column_repository.update(column, enable_status_color=True, updated_by=user_id)
@@ -3654,7 +3770,7 @@ class PlanningService:
         else:
             custom_status_tag_id = None
 
-        cell = await self.cell_repository.get_by_row_and_column(row_id, column_id)
+        cell = prefetched_cell if prefetched_cell is not _UNSET else await self.cell_repository.get_by_row_and_column(row_id, column_id)
 
         if status_color is not None:
             has_active_value = False
@@ -3724,24 +3840,30 @@ class PlanningService:
                 )
 
             if new_status in ("blue_ordered", "green_purchased", "yellow_dispatched"):
-                try:
-                    from app.notifications.service import NotificationService
-                    sheet = await self.sheet_repository.get_by_id(sheet_id)
-                    sheet_name = sheet.name if sheet else "Shipment Sheet"
-                    item_name = row.label or "Item"
-                    col_name = column.name or "Requirement"
-                    qty_str = f" ({cell.value} pcs)" if cell and cell.value else ""
-                    status_name = new_status.replace("_", " ").title()
-                    await NotificationService.dispatch_event(
-                        self.sheet_repository.session,
-                        event_key="shipment_status_ordered",
-                        title=f"Status Update: {item_name} marked as {status_name}",
-                        message=f"{username} updated '{item_name}'{qty_str} on sheet '{sheet_name}' ({col_name}) to {status_name}.",
-                        link=f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
-                        sender_id=user_id,
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to dispatch shipment_status_ordered notification: {e}")
+                sheet = await self.sheet_repository.get_by_id(sheet_id)
+                sheet_name = sheet.name if sheet else "Shipment Sheet"
+                item_name = row.label or "Item"
+                col_name = column.name or "Requirement"
+                qty_str = f" ({cell.value} pcs)" if cell and cell.value else ""
+                status_name = new_status.replace("_", " ").title()
+                status_notif_payload = {
+                    "event_key": "shipment_status_ordered",
+                    "title": f"Status Update: {item_name} marked as {status_name}",
+                    "message": f"{username} updated '{item_name}'{qty_str} on sheet '{sheet_name}' ({col_name}) to {status_name}.",
+                    "link": f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
+                    "sender_id": user_id,
+                }
+                if defer_notifications is not None:
+                    defer_notifications.append(status_notif_payload)
+                else:
+                    try:
+                        from app.notifications.service import NotificationService
+                        await NotificationService.dispatch_event(
+                            self.sheet_repository.session,
+                            **status_notif_payload,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to dispatch shipment_status_ordered notification: {e}")
 
         return cell
 
@@ -4110,7 +4232,15 @@ class PlanningService:
             result[row.id] = row_result
         return result
 
-    async def get_mum_group_approval_dates_for_row(self, sheet_id: uuid.UUID, row_id: uuid.UUID) -> dict[int, str]:
+    async def get_mum_group_approval_dates_for_row(
+        self,
+        sheet_id: uuid.UUID,
+        row_id: uuid.UUID,
+        *,
+        prefetched_columns: Any = _UNSET,
+        prefetched_row_cells: Any = _UNSET,
+        prefetched_mum_label: Any = _UNSET,
+    ) -> dict[int, str]:
         """
         Return {mum_group_number: iso_date_string} for every Mum group on
         this row that has an active number (> 0) -- one entry per
@@ -4118,8 +4248,16 @@ class PlanningService:
         (frontend's ``mumGroupNumber``, the eye popover, delete/hide
         cascade).
         """
-        columns = await self.column_repository.list_for_sheet(sheet_id)
-        mum_label = await self._get_mum_group_label(sheet_id)
+        columns = (
+            prefetched_columns
+            if prefetched_columns is not _UNSET
+            else await self.column_repository.list_for_sheet(sheet_id)
+        )
+        mum_label = (
+            prefetched_mum_label
+            if prefetched_mum_label is not _UNSET
+            else await self._get_mum_group_label(sheet_id)
+        )
 
         mum_cols: list[tuple[int, uuid.UUID]] = []
         for c in columns:
@@ -4129,6 +4267,12 @@ class PlanningService:
 
         if not mum_cols:
             return {}
+
+        if isinstance(prefetched_row_cells, dict):
+            cells_by_col = prefetched_row_cells
+        else:
+            row_cells = await self.cell_repository.list_for_rows([row_id])
+            cells_by_col = {rc.column_id: rc for rc in row_cells}
 
         entries = await self.change_log_repository.list_for_row(row_id, limit=200)
         blue_by_col: dict[uuid.UUID, Any] = {}
@@ -4143,7 +4287,7 @@ class PlanningService:
 
         result: dict[int, str] = {}
         for num, col_id in mum_cols:
-            cell = await self.cell_repository.get_by_row_and_column(row_id, col_id)
+            cell = cells_by_col.get(col_id)
             if not cell or not cell.value or not cell.value.strip():
                 continue
             try:

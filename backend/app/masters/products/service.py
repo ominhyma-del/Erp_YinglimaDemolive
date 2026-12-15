@@ -332,7 +332,13 @@ class ProductService:
             except Exception:
                 pass
 
-    async def update(self, product_id: uuid.UUID, **field_values: Any) -> Product:
+    async def update(
+        self,
+        product_id: uuid.UUID,
+        *,
+        defer_planning_refresh: bool = False,
+        **field_values: Any,
+    ) -> Product:
         """Update an existing product, validating code uniqueness and every foreign-key reference."""
         from app.common.trash_conflict import check_trash_or_duplicate
         from app.masters.products.models import Product
@@ -362,18 +368,33 @@ class ProductService:
                 name_only_check_trash=True,
             )
 
-        merged = {
-            "category_id": field_values.get("category_id", product.category_id),
-            "sub_category_id": field_values.get("sub_category_id", product.sub_category_id),
-            "brand_id": field_values.get("brand_id", product.brand_id),
-            "hsn_id": field_values.get("hsn_id", product.hsn_id),
-            "uom_id": field_values.get("uom_id", product.uom_id),
-            "secondary_uom_id": field_values.get("secondary_uom_id", product.secondary_uom_id),
-            "supplier_id": field_values.get("supplier_id", product.supplier_id),
-        }
-        await self._validate_references(merged)
-        if "supplier_id" in field_values:
-            field_values["supplier_id"] = merged["supplier_id"]
+        # Only validate foreign keys that were actually supplied & changed (while still enforcing
+        # cross-field invariants for category/sub_category and uom/secondary_uom).
+        fk_to_validate: dict[str, Any] = {}
+        cat_changed = "category_id" in field_values and field_values["category_id"] != product.category_id
+        sub_changed = "sub_category_id" in field_values and field_values["sub_category_id"] != product.sub_category_id
+        if cat_changed:
+            fk_to_validate["category_id"] = field_values["category_id"]
+        if sub_changed or (cat_changed and product.sub_category_id is not None):
+            fk_to_validate["sub_category_id"] = field_values.get("sub_category_id", product.sub_category_id)
+            if "category_id" not in fk_to_validate:
+                fk_to_validate["category_id"] = field_values.get("category_id", product.category_id)
+        for fk_key in ("brand_id", "hsn_id", "supplier_id"):
+            if fk_key in field_values and field_values[fk_key] != getattr(product, fk_key):
+                fk_to_validate[fk_key] = field_values[fk_key]
+        uom_changed = "uom_id" in field_values and field_values["uom_id"] != product.uom_id
+        sec_uom_changed = "secondary_uom_id" in field_values and field_values["secondary_uom_id"] != product.secondary_uom_id
+        if uom_changed:
+            fk_to_validate["uom_id"] = field_values["uom_id"]
+        if sec_uom_changed or (uom_changed and product.secondary_uom_id is not None):
+            fk_to_validate["secondary_uom_id"] = field_values.get("secondary_uom_id", product.secondary_uom_id)
+            if "uom_id" not in fk_to_validate:
+                fk_to_validate["uom_id"] = field_values.get("uom_id", product.uom_id)
+
+        if fk_to_validate:
+            await self._validate_references(fk_to_validate)
+            if "supplier_id" in fk_to_validate:
+                field_values["supplier_id"] = fk_to_validate["supplier_id"]
 
         # Auto-compute CBM if dimensions updated
         l = field_values.get("length_cm") if "length_cm" in field_values else (field_values.get("length") or product.length_cm or product.length)
@@ -390,19 +411,20 @@ class ProductService:
             if "supplier_id" in field_values and field_values["supplier_id"]:
                 await self._sync_supplier_link(product.id, field_values["supplier_id"])
         await self._invalidate_cache()
-        # Best-effort, never raises: tells any already-open Shipment
-        # Planning tab whose ITEM column (or any other LINKED_LOOKUP/
-        # AGGREGATE column) is linked to this exact product to refresh it
-        # live, instead of only picking up the change on next reload.
-        await notify_source_record_changed("product", product.id)
-        # Persist the actual recomputed values into every affected
-        # Planning cell's stored value (not just notify already-open
-        # tabs) -- this is what lets a grid load stay a plain read with
-        # zero computation, per the store-on-write architecture (see
-        # PlanningService.recompute_and_store_cells_referencing_record).
-        # Uses THIS request's own session so the cell refresh commits
-        # together with the product edit itself.
-        await refresh_planning_cells_for_record(self.repository.session, "product", product.id)
+        if not defer_planning_refresh:
+            # Best-effort, never raises: tells any already-open Shipment
+            # Planning tab whose ITEM column (or any other LINKED_LOOKUP/
+            # AGGREGATE column) is linked to this exact product to refresh it
+            # live, instead of only picking up the change on next reload.
+            await notify_source_record_changed("product", product.id)
+            # Persist the actual recomputed values into every affected
+            # Planning cell's stored value (not just notify already-open
+            # tabs) -- this is what lets a grid load stay a plain read with
+            # zero computation, per the store-on-write architecture (see
+            # PlanningService.recompute_and_store_cells_referencing_record).
+            # Uses THIS request's own session so the cell refresh commits
+            # together with the product edit itself.
+            await refresh_planning_cells_for_record(self.repository.session, "product", product.id)
         return product
 
     async def activate(self, product_id: uuid.UUID) -> Product:

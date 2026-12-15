@@ -318,3 +318,9 @@ Inhyma and Yinglima maintain independent relational UUID namespaces. Products ar
 - **CSV/XLSX Export Formula Neutralization & Import Limits (`AUD-048` — `masters/import_export.py`):**
   - Prefixed formula-leading cell values (`=`, `+`, `-`, `@`, `	`, `
 `) during CSV/XLSX export to prevent spreadsheet formula injection, and enforced 20 MB / 10,000-row import caps.
+
+---
+
+## 19. Fast Product Edit (`PATCH /masters/products/{id}`) & Background Planning Cell Refresh (2026-12-14)
+* **Changed-Only Foreign-Key Validation (`masters/products/service.py`):** `ProductService.update()` now validates only foreign keys that were actually supplied and changed (while preserving `sub_category` → `category` and `secondary_uom != uom` invariants), eliminating up to 7 redundant DB `SELECT` queries per edit.
+* **Background Shipment Planning Refresh (`planning/ws_manager.py`, `masters/products/routes.py`):** Added `refresh_planning_cells_in_background("product", product.id)` scheduled via FastAPI `BackgroundTasks` after `PATCH /masters/products/{id}` commits, so the user's edit returns immediately while affected Shipment Planning cells still recompute, commit in a dedicated session, and broadcast live updates right afterward. Direct service callers (`defer_planning_refresh=False` default) retain synchronous behavior.

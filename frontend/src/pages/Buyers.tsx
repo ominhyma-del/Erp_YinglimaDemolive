@@ -307,11 +307,11 @@ function BuyerSkeletonRows({
               <td
                 key={`buyer-sk-cell-${colIdx}`}
                 style={{
-                  padding: colIdx === 0 || colIdx === 1 ? "10px 8px" : "10px 14px",
+                  padding: colIdx === 0 ? "10px 8px" : colIdx === 1 ? "8px 4px" : "10px 14px",
                   verticalAlign: "middle",
-                  width: colIdx === 0 ? "40px" : colIdx === 1 ? "65px" : colIdx === 2 ? "240px" : colIdx === 4 ? "240px" : undefined,
-                  minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "65px" : colIdx === 2 ? "160px" : colIdx === 4 ? "220px" : undefined,
-                  maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "75px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
+                  width: colIdx === 0 ? "40px" : colIdx === 1 ? "72px" : colIdx === 2 ? "240px" : colIdx === 4 ? "240px" : undefined,
+                  minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "70px" : colIdx === 2 ? "160px" : colIdx === 4 ? "220px" : undefined,
+                  maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "78px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
                   textAlign: colIdx === 0 || colIdx === 1 ? "center" : "left",
                   ...getFreezeStyle(colIdx, false),
                 }}
@@ -3626,14 +3626,14 @@ export function BuyersPage() {
                       <th
                         key={colIdx}
                         style={{
-                          padding: colIdx === 0 || colIdx === 1 ? "10px 8px" : "10px 14px",
-                          width: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "240px" : colIdx === 4 ? "260px" : undefined,
-                          minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "75px" : colIdx === 2 ? "160px" : colIdx === 4 ? "230px" : undefined,
-                          maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "85px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
+                          padding: colIdx === 0 ? "10px 8px" : colIdx === 1 ? "8px 4px" : "10px 14px",
+                          width: colIdx === 0 ? "40px" : colIdx === 1 ? "72px" : colIdx === 2 ? "240px" : colIdx === 4 ? "260px" : undefined,
+                          minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "70px" : colIdx === 2 ? "160px" : colIdx === 4 ? "230px" : undefined,
+                          maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "78px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
                           textAlign: colIdx === 0 || colIdx === 1 ? "center" : colIdx === 10 ? "center" : "left",
                           fontWeight: 700,
                           color: "#475569",
-                          whiteSpace: "nowrap",
+                          whiteSpace: colIdx === 1 ? "normal" : "nowrap",
                           ...getFreezeStyle(colIdx, true),
                         }}
                       >
@@ -3645,13 +3645,13 @@ export function BuyersPage() {
                             style={{ cursor: "pointer", width: "16px", height: "16px" }}
                           />
                         ) : isSortable ? (
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: colIdx === 1 ? "center" : "space-between", gap: "4px" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: colIdx === 1 ? "center" : "space-between", gap: colIdx === 1 ? "2px" : "4px" }}>
                             <div
                               onClick={() => handleHeaderSort(colIdx)}
                               style={{
                                 display: "inline-flex",
                                 alignItems: "center",
-                                gap: "5px",
+                                gap: colIdx === 1 ? "3px" : "5px",
                                 cursor: "pointer",
                                 userSelect: "none",
                                 flex: colIdx === 1 ? undefined : 1,
@@ -3664,7 +3664,7 @@ export function BuyersPage() {
                                   : `Click to sort by ${label} (Ascending)`
                               }
                             >
-                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <span style={colIdx === 1 ? { whiteSpace: "normal", lineHeight: 1.15, textAlign: "center" } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {label}
                               </span>
                               {isSorted ? (
@@ -3967,10 +3967,10 @@ export function BuyersPage() {
                           <td
                             key={colIdx}
                             style={{
-                              padding: colIdx === 0 || colIdx === 1 ? "10px 8px" : "10px 14px",
-                              width: colIdx === 0 ? "40px" : colIdx === 1 ? "65px" : colIdx === 2 ? "240px" : colIdx === 4 ? "240px" : undefined,
-                              minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "65px" : colIdx === 2 ? "160px" : colIdx === 4 ? "220px" : undefined,
-                              maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "75px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
+                              padding: colIdx === 0 ? "10px 8px" : colIdx === 1 ? "8px 4px" : "10px 14px",
+                              width: colIdx === 0 ? "40px" : colIdx === 1 ? "72px" : colIdx === 2 ? "240px" : colIdx === 4 ? "240px" : undefined,
+                              minWidth: colIdx === 0 ? "40px" : colIdx === 1 ? "70px" : colIdx === 2 ? "160px" : colIdx === 4 ? "220px" : undefined,
+                              maxWidth: colIdx === 0 ? "45px" : colIdx === 1 ? "78px" : colIdx === 2 ? "240px" : colIdx === 4 ? "300px" : undefined,
                               textAlign: colIdx === 0 || colIdx === 1 ? "center" : colIdx === 10 ? "center" : "left",
                               whiteSpace: colIdx === 2 || colIdx === 4 ? "normal" : "nowrap",
                               height: colIdx === 2 || colIdx === 4 ? "auto" : undefined,

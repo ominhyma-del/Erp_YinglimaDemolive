@@ -228,3 +228,26 @@ async def refresh_planning_cells_for_record(session: Any, module_key: str, recor
             "Failed to refresh Planning cells for changed source record.",
             extra={"source_module": module_key, "record_id": str(record_id)},
         )
+
+
+async def refresh_planning_cells_in_background(module_key: str, record_id: uuid.UUID) -> None:
+    """
+    Recompute & persist affected Planning cells in a dedicated background DB session,
+    commit, and then broadcast the live refresh hint to open Planning tabs.
+
+    Used by HTTP write routes (e.g. ``PATCH /masters/products/{id}``) via FastAPI
+    ``BackgroundTasks`` so the user gets an immediate response after the source record
+    commits while Planning sheets stay 100% in sync right afterward.
+    """
+    try:
+        from app.database.engine import get_sessionmaker
+
+        async with get_sessionmaker()() as db:
+            await refresh_planning_cells_for_record(db, module_key, record_id)
+            await db.commit()
+        await notify_source_record_changed(module_key, record_id)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Background Planning cell refresh failed.",
+            extra={"source_module": module_key, "record_id": str(record_id)},
+        )

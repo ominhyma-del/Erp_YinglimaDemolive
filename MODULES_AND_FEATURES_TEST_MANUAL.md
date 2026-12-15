@@ -632,7 +632,7 @@ Manage complete vendor team directory:
 
 1. **Checkbox:** Select row.
 
-2. **SR. NO.:** Row counter with sort.
+2. **SR. NO.:** Row counter with sort and freeze pin (compact `72px` width, `minWidth: 70px`, clean 2-line `SR.` / `NO.` header without `S...` truncation).
 
 3. **COMPANY NAME:** Clickable title opening Buyer Detail Side Drawer.
 
@@ -977,7 +977,7 @@ Manage complete vendor team directory:
 
 - [ ] In Add Product modal, type an existing Product Code. Verify bold red warning appears directly beneath: `⚠️ Product Code "[Code]" already exists (used by "[Name]")!` and clicking Save blocks submission.
 
-- [ ] Edit an existing product without changing its name or code. Verify no duplicate warning appears and product saves successfully.
+- [ ] Edit an existing product without changing its name or code. Verify no duplicate warning appears, `PATCH /masters/products/{id}` completes quickly (changed-only FK validation + background Shipment Planning refresh), and any linked Shipment Planning cells update cleanly right after.
 
 - [ ] Import an Excel/CSV file containing duplicate product names or codes; verify batch rejection with clear duplicate collision error.
 
@@ -2072,6 +2072,8 @@ Manage complete vendor team directory:
 
 ### 13.1. Layer 1: Buyer Inquiries Directory
 
+- **Header:** Displays the `Inquiries — Company Wise` title cleanly without the former helper subtitle (`Select a buyer company to see its consignments (e.g. FB1, FB2, ING1…).`).
+
 - **Summary Cards / Top KPIs (Interactive Filters):**
 
   - **Pending RFQs:** Count of items awaiting supplier quotes. Clickable &rarr; sets tab to `Pending`.
@@ -2970,7 +2972,7 @@ Manage complete vendor team directory:
 
 - [ ] Click `+ Add Column`, create column `Test Number` with type `NUMBER` and source `MANUAL`. Verify column appears in grid.
 
-- [ ] Edit a cell in the grid, change value, click off, verify cell value persists on reload.
+- [ ] Edit a cell in the grid (e.g. a `MUM 48` quantity cell), change value, click off — verify `PUT .../value` completes quickly without N+1 lag, status turns Blue (`Ordered`), `Approval Date` and derived formula totals (`NO. OF PKG`, `TOTAL WEIGHT`, `TOTAL CBM`) update accurately, and value persists on reload.
 
 - [ ] Hover over a cell, click the status swatch, select Green (`Purchased`). Verify cell displays green status tag.
 

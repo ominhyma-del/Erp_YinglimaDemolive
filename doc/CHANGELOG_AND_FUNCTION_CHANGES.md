@@ -3,6 +3,27 @@
 **System:** Yinglima_ERP (China Procurement)  
 **Scope:** Functional updates, schema changes, UI hardening, and bug fixes.
 
+### 51. Product Master — Fast Product Edit via Changed-Only FK Validation & Background Planning Refresh (`products/service.py`, `products/routes.py`, `planning/ws_manager.py`) (2026-12-14)
+- **Changed-Only FK Validation (`backend/app/masters/products/service.py`):** Updated `ProductService.update()` to only query/validate foreign keys (`category_id`, `sub_category_id`, `brand_id`, `hsn_id`, `uom_id`, `secondary_uom_id`, `supplier_id`) that were actually supplied and changed (preserving cross-field `sub_category`/`category` and `secondary_uom`/`uom` invariants) and added an opt-in `defer_planning_refresh: bool = False` flag (backward-compatible default `False` for direct service/import callers).
+- **Background Planning Cell Refresh (`backend/app/planning/ws_manager.py`, `backend/app/masters/products/routes.py`):** Added `refresh_planning_cells_in_background(module_key, record_id)` (opens a dedicated `get_sessionmaker()` session, runs `refresh_planning_cells_for_record`, commits, then broadcasts `notify_source_record_changed`) and wired `PATCH /api/v1/masters/products/{product_id}` to pass `defer_planning_refresh=True` and schedule it via FastAPI `BackgroundTasks` after commit.
+
+### 50. Shipment Planning — Eliminate N+1 Queries & Speed Up Cell Value/Status Saves (`planning/service.py`, `planning/routes.py`) (2026-12-14)
+- **Eliminated N+1 DB Round-Trips (`backend/app/planning/service.py`):**
+  - Replaced the per-Mum-column `get_by_row_and_column` loop in `get_mum_group_approval_dates_for_row` with a single `list_for_rows([row_id])` (or prefetched row cells), cutting up to 48+ DB queries per edit down to 0–1.
+  - Updated `recompute_and_store_cell` to reuse `prefetched_row_cells` instead of re-querying each cell and skip DB `UPDATE`s when the recomputed value is unchanged.
+  - Added per-call linked-record cache (`prefetched_record_cache`) and `prefetched_mum_label` forwarding in `compute_cell_display_value` / `_compute_mum_derived_value`, and short-circuited `_compute_mum_derived_value` before fetching `PKG QTY` when the Mum cell is empty.
+  - Passed prefetched `row`, `column`, `cell`, and `mum_label` from `set_cell_value` into `set_cell_status` and computed `out_derived_values` in a single pass inside `recompute_and_store_row`.
+- **Single-Pass Response & Background Notifications (`backend/app/planning/routes.py`):**
+  - `PUT /planning/sheets/{id}/rows/{row_id}/columns/{col_id}/value` now reuses `out_derived_values` from `set_cell_value` instead of re-running `get_row_formula_display_values` a second time.
+  - Deferred `shipment_requirement_raised` and `shipment_status_ordered` notifications to FastAPI `BackgroundTasks` (`_dispatch_deferred_notifications` using a dedicated `get_sessionmaker()` session) after transaction commit on both `PUT .../value` and `PUT .../status`.
+- **Unit Tests (`backend/tests/test_planning_cell_rules.py`):** Added `test_set_cell_value_single_pass_no_n_plus_one_on_many_mum_columns` (9/9 planning cell tests passing).
+
+### 49. Buyers Table — Fix Truncated `SR. NO.` Column Header (`Buyers.tsx`) (2026-12-14)
+- **Compact 2-Line Header Fix (`frontend/src/pages/Buyers.tsx`):** Kept the `SR. NO.` column (`colIdx === 1`) compact at `width: "72px"` (`minWidth: "70px"`, `maxWidth: "78px"`, `padding: "8px 4px"`) across header, body, and skeleton rows, tightened header flex gaps (`2px`/`3px`), and switched the `SR. NO.` header label from `nowrap`/`ellipsis` to `whiteSpace: "normal"` (`lineHeight: 1.15`) so `SR.` / `NO.` wraps cleanly without truncating to `"S..."` or taking extra width.
+
+### 48. Inquiries — Remove Helper Subtitle Under Company-Wise Header (`Inquiries.tsx`) (2026-12-10)
+- **Header Cleanup (`frontend/src/pages/Inquiries.tsx`):** Removed the muted `<p>` helper text (`Select a buyer company to see its consignments (e.g. FB1, FB2, ING1…).`) directly below the `Inquiries — Company Wise` page title.
+
 ### 47. Notification Rules — Strict Active-Recipient Filtering, Stale ID Pruning & Quick Remove UI (`notifications/service.py`, `NotificationSettings.tsx`) (2026-12-07)
 - **Backend Recipient Validation & Pruning (`backend/app/notifications/service.py`, `backend/app/notifications/routes.py`):** Added `_parse_uuid_list` deduplication/validation, auto-pruned unknown or soft-deleted `user_ids` and `role_ids` in `NotificationService.get_rules` (persisted via `db.commit()` in `GET /notifications/rules` when dirty) and `NotificationService.update_rule` (while preserving temporarily inactive non-deleted users so they resume on re-activation), and enforced active-user (`is_active=True`, `deleted_at IS NULL`, `status=ACTIVE`) and non-deleted `Role` filtering in `NotificationService.dispatch_event` so only explicitly assigned active recipients receive alerts.
 - **Notification Rules UI Cleanup (`frontend/src/pages/NotificationSettings.tsx`):** Distinguished unmapped/inactive IDs (`"Unknown / Inactive User"` / `"Unknown Department"` in amber pills instead of `"User"`), added one-click `×` removal on department/user pills for `notification_settings.manage` users, and added **Clear All** and **Remove Unlisted** actions inside the Edit Rule modal.
