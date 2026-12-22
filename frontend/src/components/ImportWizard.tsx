@@ -307,6 +307,7 @@ const IDENTITY_FIELD_GROUPS: string[][] = [
   ["code", "category_code"], // sub-categories: code is only unique within a category
   ["code"],
   ["company_name", "country_code", "state_name", "city_name"], // suppliers
+  ["company_name"], // buyers (company_name is globally unique)
   ["name", "country_code", "state_name"], // cities
   ["name", "country_code"], // states
   ["name"],
@@ -817,7 +818,7 @@ export function WizardModal({
       );
 
       const aggregated: ImportSummary = {
-        total_rows: rows.length,
+        total_rows: inFileDuplicates.length,
         created: 0,
         updated: 0,
         unchanged: 0,

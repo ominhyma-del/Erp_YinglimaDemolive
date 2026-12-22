@@ -1445,16 +1445,7 @@ export function ProductsPage() {
 
                   return (
                     <option key={s.id} value={s.id} label={searchLabel}>
-                      {hasBrand ? (
-                        <span>
-                          <strong style={{ fontWeight: 700, color: "#0f172a" }}>{brand}</strong>
-                          {showCompInParens && (
-                            <span style={{ color: "#64748b", marginLeft: "5px" }}>({comp})</span>
-                          )}
-                        </span>
-                      ) : (
-                        <span>{comp}</span>
-                      )}
+                      {searchLabel}
                     </option>
                   );
                 })}

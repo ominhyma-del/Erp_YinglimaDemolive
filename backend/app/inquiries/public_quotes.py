@@ -46,8 +46,12 @@ _public_rfq_hits: dict[str, list[float]] = defaultdict(list)
 def _enforce_public_rfq_rate_limit(request: Request) -> None:
     client_ip = (request.client.host if request.client else "unknown") or "unknown"
     now = time.monotonic()
-    bucket = _public_rfq_hits[client_ip]
     cutoff = now - _PUBLIC_RFQ_RATE_WINDOW_SECONDS
+    if len(_public_rfq_hits) > 1000:
+        stale_ips = [ip for ip, ts_list in _public_rfq_hits.items() if not ts_list or ts_list[-1] < cutoff]
+        for ip in stale_ips:
+            _public_rfq_hits.pop(ip, None)
+    bucket = _public_rfq_hits[client_ip]
     while bucket and bucket[0] < cutoff:
         bucket.pop(0)
     if len(bucket) >= _PUBLIC_RFQ_MAX_REQUESTS_PER_WINDOW:
@@ -58,9 +62,22 @@ def _enforce_public_rfq_rate_limit(request: Request) -> None:
     bucket.append(now)
 
 
-def _verify_supplier_in_rfq(rfq: RFQ, supplier_id: uuid.UUID) -> None:
+def _verify_supplier_in_rfq(rfq: RFQ, supplier_id: uuid.UUID, token_item_id: str | None = None) -> None:
+    if token_item_id and str(rfq.inquiry_item_id).lower() != str(token_item_id).strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This quotation link does not match the requested item.",
+        )
     allowed = {str(sid).strip().lower() for sid in (rfq.supplier_ids or []) if sid}
-    if not allowed or str(supplier_id).lower() not in allowed:
+    if not allowed:
+        # Legacy RFQs created with supplier_type="all" before supplier_ids persistence
+        if (rfq.supplier_type or "").strip().lower() == "all":
+            return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This quotation link is not authorized for the specified supplier.",
+        )
+    if str(supplier_id).lower() not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This quotation link is not authorized for the specified supplier.",
@@ -144,7 +161,7 @@ async def get_public_rfq_details(
     rfq = (await db.execute(rfq_stmt)).scalar_one_or_none()
     if not rfq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request for Quotation not found or expired.")
-    _verify_supplier_in_rfq(rfq, supplier_id)
+    _verify_supplier_in_rfq(rfq, supplier_id, token_data.get("item_id"))
 
     item_id = rfq.inquiry_item_id
 
@@ -164,10 +181,11 @@ async def get_public_rfq_details(
         if prod:
             product_name = prod.product_name_tally or prod.product_name
             product_code = prod.product_code or "N/A"
-            if prod.uom_id:
-                uom = (await db.execute(select(UnitOfMeasurement).where(UnitOfMeasurement.id == prod.uom_id))).scalar_one_or_none()
-                if uom:
-                    uom_name = uom.name
+    effective_uom_id = item.uom_id or (prod.uom_id if prod else None)
+    if effective_uom_id:
+        uom = (await db.execute(select(UnitOfMeasurement).where(UnitOfMeasurement.id == effective_uom_id))).scalar_one_or_none()
+        if uom:
+            uom_name = uom.name
 
     # Load Supplier
     supplier_stmt = select(Supplier).where(Supplier.id == supplier_id)
@@ -180,7 +198,7 @@ async def get_public_rfq_details(
     if inquiry and inquiry.buyer_id:
         buyer = (await db.execute(select(Buyer).where(Buyer.id == inquiry.buyer_id))).scalar_one_or_none()
         if buyer:
-            buyer_name = buyer.company_name or buyer.name or "Buyer Company"
+            buyer_name = buyer.company_name or "Buyer Company"
 
     # Check if a quote was already submitted by this supplier for this item
     existing_quote_stmt = select(Quotation).where(
@@ -202,7 +220,7 @@ async def get_public_rfq_details(
         "uom_name": uom_name,
         "brand_preference": item.brand_preference,
         "product_specs_remarks": item.product_specs_remarks,
-        "procurement_remarks": item.procurement_remarks,
+        "procurement_remarks": None,
         "expected_receiving_date": str(rfq.expected_receiving_date) if rfq and rfq.expected_receiving_date else None,
         "rfq_notes": rfq.notes if rfq else None,
         "packaging_quantity": float(prod.packaging_quantity) if prod and prod.packaging_quantity is not None else None,
@@ -247,7 +265,7 @@ async def submit_public_rfq_quotation(
     rfq = (await db.execute(rfq_stmt)).scalar_one_or_none()
     if not rfq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request for Quotation not found.")
-    _verify_supplier_in_rfq(rfq, supplier_id)
+    _verify_supplier_in_rfq(rfq, supplier_id, token_data.get("item_id"))
 
     item_id = rfq.inquiry_item_id
     creator_id = rfq.created_by

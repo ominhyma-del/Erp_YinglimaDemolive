@@ -297,6 +297,23 @@ class Settings(BaseSettings):
     ERP_KEY: str = "yinglima"
     ERP_DISPLAY_NAME: str = "Yinglima ERP"
 
+    # -------------------------------------------------------------------
+    # Mobile App (Flutter) -- see app/mobile and doc/SYSTEM_DOCUMENTATION.md
+    # -------------------------------------------------------------------
+    # Versions the mobile app compares itself against on start-up
+    # (GET /mobile/bootstrap): below MIN -> forced update, below LATEST ->
+    # optional update prompt.  Plain configuration, read from .env locally
+    # and from environment variables on Render.
+    MOBILE_MIN_APP_VERSION: str = "1.0.0"
+    MOBILE_LATEST_APP_VERSION: str = "1.0.0"
+    # Push notifications through Firebase Cloud Messaging (HTTP v1).  Off by
+    # default: with MOBILE_PUSH_ENABLED=false (or no service account) nothing
+    # is sent and nothing else changes.  FCM_SERVICE_ACCOUNT_JSON accepts the
+    # service-account JSON itself or the same JSON base64-encoded.
+    MOBILE_PUSH_ENABLED: bool = False
+    FCM_PROJECT_ID: str = ""
+    FCM_SERVICE_ACCOUNT_JSON: str = ""
+
     # Phase 4 feature flag (Section 59): when true, every call to
     # EventDispatcher.publish_lifecycle_event also writes a durable event
     # (see app.durable_events) in the same transaction as the business

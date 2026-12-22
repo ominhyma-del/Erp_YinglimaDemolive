@@ -28,8 +28,12 @@ def validate_phone_number(value: str | None, *, field_label: str) -> str | None:
     if value is None or not value.strip():
         return None
     cleaned_val = value.strip()
+    if cleaned_val.startswith("'+"):
+        cleaned_val = cleaned_val[1:].strip()
     segments = [s.strip() for s in re.split(r"[,/;\n]+", cleaned_val) if s.strip()]
     for segment in segments:
+        if segment.startswith("'+"):
+            segment = segment[1:].strip()
         digit_count = len(_DIGITS_ONLY.sub("", segment))
         if digit_count < PHONE_MIN_DIGITS or digit_count > PHONE_MAX_DIGITS:
             raise BadRequestException(
@@ -78,6 +82,8 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
 
     if not company_name:
         raise BadRequestException(f"Row {row_number}: 'Company Name' is required.")
+    if len(company_name) > 255:
+        raise BadRequestException(f"Row {row_number}: 'Company Name' exceeds maximum length of 255 characters.")
     if not country_code:
         raise BadRequestException(f"Row {row_number}: 'Country' is required.")
     if not state_name:
@@ -92,27 +98,33 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
     if grade_raw.startswith("GRADE "):
         grade_raw = grade_raw.replace("GRADE ", "").strip()
     grade = None
-    if grade_raw:
+    if grade_raw and grade_raw not in ("SELECT", "-- SELECT --", "-- SELECT GRADE --"):
         try:
             grade = SupplierGrade(grade_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Supplier Grade '{grade_raw}'. Allowed values: A, B, C."
+            ) from exc
 
     status_raw = _get_field(raw_row, "Current Status", "current_status").lower()
     current_status = None
-    if status_raw:
+    if status_raw and status_raw not in ("select", "-- select --", "-- select status --"):
         try:
             current_status = SupplierCurrentStatus(status_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Current Status '{status_raw}'. Allowed values: New, Existing."
+            ) from exc
 
     potential_raw = _get_field(raw_row, "Potential", "potential").lower()
     potential = None
-    if potential_raw:
+    if potential_raw and potential_raw not in ("select", "-- select --", "-- select potential --"):
         try:
             potential = SupplierPotential(potential_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Potential '{potential_raw}'. Allowed values: Yes, No."
+            ) from exc
 
     visited_raw = _get_field(raw_row, "Visited Factory/Office", "Visited Factory/Office?", "visited_factory_office").lower()
     visited_factory_office = visited_raw in ("true", "yes", "1", "y")
@@ -142,9 +154,9 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
         whatsapp_number_raw, field_label=f"Row {row_number}: WhatsApp Number"
     ) if whatsapp_number_raw else None
 
-    wechat_number = validate_phone_number(
-        wechat_number_raw, field_label=f"Row {row_number}: WeChat Number"
-    ) if wechat_number_raw else None
+    # WeChat IDs can be alphanumeric (e.g. 'zhangwei_sales') or phone numbers; unescape leading '+ if exported
+    wechat_clean = wechat_number_raw[1:].strip() if wechat_number_raw.startswith("'+") else wechat_number_raw
+    wechat_number = wechat_clean or None
 
     email_raw = _get_field(raw_row, "Emails", "Email", "email", "emails")
     email = validate_email_format(email_raw) if email_raw else None
@@ -160,6 +172,7 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
         "Brand",
         "brand_description",
     )
+    contact_salutation = _get_field(raw_row, "Salutation", "Contact Salutation", "contact_salutation")
     contact_name = _get_field(
         raw_row, "Contact Person", "Contact Person 1", "Contact Person Name", "Contact Person Name 1",
         "Primary Contact Person", "contact_full_name", "contact_person"
@@ -194,24 +207,37 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
         whatsapp_number_raw_2, field_label=f"Row {row_number}: WhatsApp Number 2"
     ) if whatsapp_number_raw_2 else None
 
-    wechat_number_2 = validate_phone_number(
-        wechat_number_raw_2, field_label=f"Row {row_number}: WeChat Number 2"
-    ) if wechat_number_raw_2 else None
+    wechat_clean_2 = wechat_number_raw_2[1:].strip() if wechat_number_raw_2.startswith("'+") else wechat_number_raw_2
+    wechat_number_2 = wechat_clean_2 or None
 
     email_2 = validate_email_format(email_raw_2) if email_raw_2 else None
 
     contact_2_data = None
     if contact_name_2 or calling_number_2 or whatsapp_number_2 or wechat_number_2 or email_2:
         contact_2_data = {
-            "person_name": contact_name_2 or "Contact Person 2",
-            "designation": designation_2 or None,
-            "calling_number": calling_number_2,
-            "whatsapp_number": whatsapp_number_2,
-            "wechat_number": wechat_number_2,
-            "email": email_2,
+            "person_name": (contact_name_2 or "Contact Person 2")[:150],
+            "designation": (designation_2[:150] if designation_2 else None),
+            "calling_number": (calling_number_2[:150] if calling_number_2 else None),
+            "whatsapp_number": (whatsapp_number_2[:150] if whatsapp_number_2 else None),
+            "wechat_number": (wechat_number_2[:150] if wechat_number_2 else None),
+            "email": (email_2[:255] if email_2 else None),
         }
 
     tax_id = _get_field(raw_row, "Tax ID / GST Number", "Tax ID Number", "tax_id_number", "GST")
+    if tax_id and len(tax_id) > 100:
+        raise BadRequestException(f"Row {row_number}: 'Tax ID / GST Number' exceeds maximum length of 100 characters.")
+    if contact_salutation and len(contact_salutation) > 10:
+        raise BadRequestException(f"Row {row_number}: 'Salutation' exceeds maximum length of 10 characters.")
+    for fld_label, fld_val in (
+        ("Contact Person", contact_name),
+        ("Designation", designation),
+        ("Calling Number", calling_number),
+        ("WhatsApp Number", whatsapp_number),
+        ("WeChat Number", wechat_number),
+    ):
+        if fld_val and len(fld_val) > 150:
+            raise BadRequestException(f"Row {row_number}: '{fld_label}' exceeds maximum length of 150 characters.")
+
     address = _get_field(raw_row, "Address", "address")
     primary_website = _get_field(raw_row, "Primary Website", "Website", "primary_website")
     secondary_website = _get_field(raw_row, "Secondary Website", "secondary_website")
@@ -231,7 +257,7 @@ def validate_supplier_row(raw_row: dict[str, Any], row_number: int) -> dict[str,
         "country_code": country_code,
         "state_name": state_name,
         "city_name": city_name,
-        "contact_salutation": None,
+        "contact_salutation": contact_salutation or None,
         "contact_full_name": contact_name or None,
         "contact_designation": designation or None,
         "contact_calling_number": calling_number,

@@ -1,6 +1,6 @@
 /** Buyer (Client) types. Mirrors backend/app/buyers/schemas.py. */
 
-export type BuyerType = "manufacturer" | "trader";
+export type BuyerType = string;
 export type BuyerCurrentStatus = "new" | "existing";
 export type BuyerPotential = "yes" | "no";
 export type BuyerGrade = "A" | "B" | "C";

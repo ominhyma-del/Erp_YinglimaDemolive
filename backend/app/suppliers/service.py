@@ -220,14 +220,13 @@ class SupplierService:
         """
         Document Notes: "once changed from 'New' to 'Existing', then cannot
         edit back to 'New' (only 1 way can change -- new to existing)".
+        Also blocks clearing 'Existing' back to None/Select so delete protection cannot be bypassed.
         """
-        if new_status is None:
-            return
         existing_val = existing_status.value if hasattr(existing_status, "value") else str(existing_status or "").lower()
         new_val = new_status.value if hasattr(new_status, "value") else str(new_status or "").lower()
-        if existing_val == "existing" and new_val == "new":
+        if existing_val == "existing" and new_val != "existing":
             raise ConflictException(
-                "Current Status cannot be changed from 'Existing' back to 'New'."
+                "Current Status cannot be changed once set to 'Existing'."
             )
 
     def _can_delete(self, supplier: Supplier) -> bool:
@@ -403,30 +402,51 @@ class SupplierService:
 
         visited = field_values.get("visited_factory_office")
         visited = supplier.visited_factory_office if visited is None else visited
-        visit_remarks = field_values.get("visit_remarks")
-        visit_remarks = supplier.visit_remarks if visit_remarks is None else visit_remarks
+        if "visit_remarks" in field_values:
+            visit_remarks = field_values["visit_remarks"]
+        elif not visited:
+            visit_remarks = None
+            field_values["visit_remarks"] = None
+        else:
+            visit_remarks = supplier.visit_remarks
         self._validate_visit_remarks(visited, visit_remarks)
 
         if "current_status" in field_values:
             self._validate_status_transition(supplier.current_status, field_values["current_status"])
 
+        old_company_name = supplier.company_name
+        old_city_id = supplier.city_id
+        old_brand_description = supplier.brand_description
+        old_current_status = supplier.current_status
+        old_supplier_grade = supplier.supplier_grade
+
         changes = dict(field_values)
+        if changes.get("version") is None:
+            changes.pop("version", None)
         if changes:
             await self.repository.update(supplier, **changes)
 
         # Collect affected product IDs so Shipment Planning stays in sync ONLY if
-        # company name, city, or product links actually changed
+        # company name, city, brand, or product links actually changed
         company_name_changed = (
             "company_name" in field_values
-            and field_values["company_name"] != supplier.company_name
+            and field_values["company_name"] != old_company_name
         )
         city_changed = (
             "city_id" in field_values
-            and field_values["city_id"] != supplier.city_id
+            and field_values["city_id"] != old_city_id
         )
         brand_changed = (
             "brand_description" in field_values
-            and field_values["brand_description"] != supplier.brand_description
+            and field_values["brand_description"] != old_brand_description
+        )
+        current_status_changed = (
+            "current_status" in field_values
+            and field_values["current_status"] != old_current_status
+        )
+        supplier_grade_changed = (
+            "supplier_grade" in field_values
+            and field_values["supplier_grade"] != old_supplier_grade
         )
 
         old_product_ids = await self.repository.list_all_product_ids(supplier_id)
@@ -520,7 +540,7 @@ class SupplierService:
         # LINKED_LOOKUP/AGGREGATE cell pulling from this supplier needs
         # its stored value refreshed after an edit.
         await notify_source_record_changed("supplier", supplier_id)
-        if company_name_changed or city_changed or "supplier_grade" in field_values:
+        if company_name_changed or city_changed or brand_changed or current_status_changed or supplier_grade_changed:
             await refresh_planning_cells_for_record(self.repository.session, "supplier", supplier_id)
         for pid in affected_product_ids:
             await notify_source_record_changed("product", pid)
@@ -530,8 +550,7 @@ class SupplierService:
     async def update_current_status(self, supplier_id: uuid.UUID, current_status: Any) -> Supplier:
         """List-view inline "editable dropdown" for Current Status."""
         supplier = await self.get_by_id_or_raise(supplier_id)
-        if current_status is not None:
-            self._validate_status_transition(supplier.current_status, current_status)
+        self._validate_status_transition(supplier.current_status, current_status)
         await self.repository.update(supplier, current_status=current_status)
         await self._invalidate_cache()
         await notify_source_record_changed("supplier", supplier_id)
@@ -688,7 +707,11 @@ class SupplierService:
             if existing_primary and existing_primary.id != contact.id:
                 await self.contact_repository.update(existing_primary, is_primary=False)
 
-        changes = {k: v for k, v in field_values.items() if v is not None}
+        changes = {
+            k: v
+            for k, v in field_values.items()
+            if not (k in ("person_name", "is_primary") and v is None)
+        }
         if changes:
             await self.contact_repository.update(contact, **changes)
 
@@ -762,15 +785,61 @@ class SupplierService:
         """
         rows = parse_rows_from_file(filename, raw_bytes)
 
-        # Pre-fetch existing suppliers for duplicate detection
+        # Pre-fetch existing active and trashed suppliers for O(1) duplicate detection
         existing_suppliers = await self.repository.list_all()
         existing_map = {s.company_name.strip().lower(): s for s in existing_suppliers}
+
+        trashed_res = await self.repository.session.execute(
+            select(Supplier.id, Supplier.company_name).where(Supplier.deleted_at.is_not(None))
+        )
+        trashed_map = {
+            r.company_name.strip().lower(): (r.id, r.company_name)
+            for r in trashed_res.all()
+            if r.company_name
+        }
 
         all_countries = await self.country_repository.list_all()
         all_states = await self.state_repository.list_all()
         all_cities = await self.city_repository.list_all()
         all_cats = await self.category_repository.list_all()
         all_sub_cats = await self.sub_category_repository.list_all()
+
+        all_products: list[Any] = []
+        if self.product_repository:
+            try:
+                all_products = list(await self.product_repository.list_all())
+            except Exception:
+                all_products = []
+
+        country_by_key: dict[str, Any] = {}
+        for c in all_countries:
+            if c.code:
+                country_by_key[c.code.strip().lower()] = c
+            if c.name:
+                country_by_key[c.name.strip().lower()] = c
+
+        state_by_country_key: dict[tuple[uuid.UUID, str], Any] = {}
+        state_by_id = {s.id: s for s in all_states}
+        for s in all_states:
+            if s.name:
+                state_by_country_key[(s.country_id, s.name.strip().lower())] = s
+            if s.code:
+                state_by_country_key[(s.country_id, s.code.strip().lower())] = s
+
+        city_by_state_key: dict[tuple[uuid.UUID, str], Any] = {}
+        city_by_id = {ct.id: ct for ct in all_cities}
+        for ct in all_cities:
+            if ct.name:
+                city_by_state_key[(ct.state_id, ct.name.strip().lower())] = ct
+
+        cat_by_name = {c.name.strip().lower(): c for c in all_cats if c.name}
+        sub_cat_by_name = {sc.name.strip().lower(): sc for sc in all_sub_cats if sc.name}
+        prod_by_key: dict[str, Any] = {}
+        for p in all_products:
+            for attr in ("product_name_tally", "product_name", "product_code"):
+                val = getattr(p, attr, None)
+                if val and str(val).strip():
+                    prod_by_key[str(val).strip().lower()] = p
 
         country_name_map = {str(c.id): c.name for c in all_countries}
         state_name_map = {str(s.id): s.name for s in all_states}
@@ -794,7 +863,8 @@ class SupplierService:
                 ).capitalize(),
             }
 
-        seen_in_batch = set()
+        seen_in_batch: set[str] = set()
+        planning_refresh_supplier_ids: set[uuid.UUID] = set()
 
         async def _create(field_values: dict[str, Any]) -> Supplier | tuple[str, Supplier]:
             company_name = field_values["company_name"].strip()
@@ -806,8 +876,9 @@ class SupplierService:
             email = field_values.pop("email", None)
             cat_names_raw = field_values.pop("category_names_raw", None)
             sub_cat_names_raw = field_values.pop("sub_category_names_raw", None)
-            _prod_names_raw = field_values.pop("product_names_raw", None)
+            prod_names_raw = field_values.pop("product_names_raw", None)
 
+            contact_salutation = field_values.pop("contact_salutation", None)
             contact_name = field_values.pop("contact_full_name", None)
             contact_desig = field_values.pop("contact_designation", None)
             contact_call = field_values.pop("contact_calling_number", None)
@@ -816,20 +887,17 @@ class SupplierService:
             contact_2 = field_values.pop("contact_2", None)
 
             # ----------------------------------------------------------
-            # UPDATE EXISTING MODE: If supplier exists, safely update
+            # UPDATE EXISTING MODE: Validate everything BEFORE mutating
             # ----------------------------------------------------------
             if update_existing and batch_key in existing_map:
                 target_supplier = existing_map[batch_key]
                 update_kwargs: dict[str, Any] = {}
                 has_changes = False
 
-                # 1. Country validation if provided
+                # 1. Strict Country / State / City hierarchy validation
                 target_country_id = target_supplier.country_id
                 if country_raw:
-                    c_match = next(
-                        (c for c in all_countries if c.code.upper() == country_raw.upper() or c.name.lower() == country_raw.lower()),
-                        None,
-                    )
+                    c_match = country_by_key.get(country_raw.lower())
                     if c_match is None:
                         raise BadRequestException(f"Country '{country_raw}' does not exist in Country Master.")
                     if target_supplier.country_id != c_match.id:
@@ -837,69 +905,87 @@ class SupplierService:
                         has_changes = True
                     target_country_id = c_match.id
 
-                # 2. State validation if provided
                 target_state_id = target_supplier.state_id
                 if state_raw:
-                    s_match = next(
-                        (s for s in all_states if s.country_id == target_country_id and (s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower()))),
-                        None,
-                    )
+                    s_match = state_by_country_key.get((target_country_id, state_raw.lower()))
                     if s_match is None:
-                        s_match = next((s for s in all_states if s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower())), None)
-                    if s_match is None:
-                        raise BadRequestException(f"State '{state_raw}' does not exist in State Master.")
+                        raise BadRequestException(
+                            f"State '{state_raw}' does not exist in State Master for the selected Country."
+                        )
                     if target_supplier.state_id != s_match.id:
                         update_kwargs["state_id"] = s_match.id
                         has_changes = True
                     target_state_id = s_match.id
+                else:
+                    existing_state = state_by_id.get(target_state_id)
+                    if existing_state is not None and existing_state.country_id != target_country_id:
+                        raise BadRequestException("The supplier's existing State does not belong to the new Country.")
 
-                # 3. City validation if provided
+                target_city_id = target_supplier.city_id
                 if city_raw:
-                    ct_match = next(
-                        (ct for ct in all_cities if ct.state_id == target_state_id and ct.name.lower() == city_raw.lower()),
-                        None,
-                    )
+                    ct_match = city_by_state_key.get((target_state_id, city_raw.lower()))
                     if ct_match is None:
-                        ct_match = next((ct for ct in all_cities if ct.name.lower() == city_raw.lower()), None)
-                    if ct_match is None:
-                        raise BadRequestException(f"City '{city_raw}' does not exist in City Master.")
+                        raise BadRequestException(
+                            f"City '{city_raw}' does not exist in City Master for the selected State."
+                        )
                     if target_supplier.city_id != ct_match.id:
                         update_kwargs["city_id"] = ct_match.id
                         has_changes = True
+                    target_city_id = ct_match.id
+                else:
+                    existing_city = city_by_id.get(target_city_id)
+                    if existing_city is not None and existing_city.state_id != target_state_id:
+                        raise BadRequestException("The supplier's existing City does not belong to the new State.")
 
-                # 4. Category validation if provided
+                # 2. Validate categories, sub-categories, products BEFORE mutating any DB link
+                new_cat_ids: list[uuid.UUID] | None = None
                 if cat_names_raw and str(cat_names_raw).strip():
-                    cat_ids = []
+                    cat_ids: list[uuid.UUID] = []
                     for cn in cat_names_raw.split(","):
                         cn_clean = cn.strip().lower()
                         if not cn_clean:
                             continue
-                        matched_cat = next((c for c in all_cats if c.name.lower() == cn_clean), None)
+                        matched_cat = cat_by_name.get(cn_clean)
                         if not matched_cat:
                             raise BadRequestException(f"Product Category '{cn.strip()}' does not exist in Category Master.")
-                        cat_ids.append(matched_cat.id)
+                        if matched_cat.id not in cat_ids:
+                            cat_ids.append(matched_cat.id)
                     curr_cat_ids = {link.category_id for link in getattr(target_supplier, "category_links", [])}
                     if set(cat_ids) != curr_cat_ids:
-                        has_changes = True
-                        await self.repository.replace_category_links(target_supplier.id, cat_ids)
+                        new_cat_ids = cat_ids
 
-                # 5. Sub-Category validation if provided
+                new_sub_ids: list[uuid.UUID] | None = None
                 if sub_cat_names_raw and str(sub_cat_names_raw).strip():
-                    sub_ids = []
+                    sub_ids: list[uuid.UUID] = []
                     for scn in sub_cat_names_raw.split(","):
                         scn_clean = scn.strip().lower()
                         if not scn_clean:
                             continue
-                        matched_sc = next((sc for sc in all_sub_cats if sc.name.lower() == scn_clean), None)
+                        matched_sc = sub_cat_by_name.get(scn_clean)
                         if not matched_sc:
                             raise BadRequestException(f"Product Sub Category '{scn.strip()}' does not exist in Sub Category Master.")
-                        sub_ids.append(matched_sc.id)
+                        if matched_sc.id not in sub_ids:
+                            sub_ids.append(matched_sc.id)
                     curr_sub_ids = {link.sub_category_id for link in getattr(target_supplier, "sub_category_links", [])}
                     if set(sub_ids) != curr_sub_ids:
-                        has_changes = True
-                        await self.repository.replace_sub_category_links(target_supplier.id, sub_ids)
+                        new_sub_ids = sub_ids
 
-                # Direct field comparison: exclude relations and composite fields handled separately
+                new_prod_ids: list[uuid.UUID] | None = None
+                if prod_names_raw and str(prod_names_raw).strip() and prod_by_key:
+                    prod_ids_parsed: list[uuid.UUID] = []
+                    for pn in prod_names_raw.split(","):
+                        pn_clean = pn.strip().lower()
+                        if not pn_clean:
+                            continue
+                        matched_prod = prod_by_key.get(pn_clean)
+                        if matched_prod and matched_prod.id not in prod_ids_parsed:
+                            prod_ids_parsed.append(matched_prod.id)
+                    if prod_ids_parsed:
+                        curr_prod_ids = {link.product_id for link in getattr(target_supplier, "product_links", [])}
+                        if set(prod_ids_parsed) != curr_prod_ids:
+                            new_prod_ids = prod_ids_parsed
+
+                # 3. Direct field comparison + business rule checks BEFORE writing
                 skip_fields = {
                     "company_name", "country_id", "state_id", "city_id", "category_ids", "sub_category_ids",
                     "category_names_raw", "sub_category_names_raw", "product_names_raw", "country_code",
@@ -916,6 +1002,20 @@ class SupplierService:
                             update_kwargs[k] = v
                             has_changes = True
 
+                if "current_status" in update_kwargs:
+                    self._validate_status_transition(target_supplier.current_status, update_kwargs["current_status"])
+
+                eff_visited = update_kwargs.get("visited_factory_office", target_supplier.visited_factory_office)
+                eff_remarks = update_kwargs.get("visit_remarks", target_supplier.visit_remarks)
+                if not eff_visited and "visited_factory_office" in update_kwargs and "visit_remarks" not in update_kwargs:
+                    eff_remarks = None
+                    update_kwargs["visit_remarks"] = None
+                self._validate_visit_remarks(bool(eff_visited), eff_remarks)
+
+                if contact_salutation and str(contact_salutation).strip():
+                    if (target_supplier.contact_salutation or "").strip() != str(contact_salutation).strip():
+                        update_kwargs["contact_salutation"] = str(contact_salutation).strip()
+                        has_changes = True
                 if contact_name and str(contact_name).strip():
                     if (target_supplier.contact_full_name or "").strip() != str(contact_name).strip():
                         update_kwargs["contact_full_name"] = str(contact_name).strip()
@@ -943,8 +1043,24 @@ class SupplierService:
                         update_kwargs["contact_wechat_number"] = clean_wc
                         has_changes = True
 
+                # 4. Now apply validated mutations atomically (inside row SAVEPOINT)
+                if new_cat_ids is not None:
+                    has_changes = True
+                    await self.repository.replace_category_links(target_supplier.id, new_cat_ids)
+                if new_sub_ids is not None:
+                    has_changes = True
+                    await self.repository.replace_sub_category_links(target_supplier.id, new_sub_ids)
+                if new_prod_ids is not None:
+                    has_changes = True
+                    await self.repository.replace_product_links(target_supplier.id, new_prod_ids)
+
                 if update_kwargs:
                     await self.repository.update(target_supplier, **update_kwargs)
+                    if any(
+                        k in update_kwargs
+                        for k in ("company_name", "city_id", "brand_description", "supplier_grade", "current_status")
+                    ):
+                        planning_refresh_supplier_ids.add(target_supplier.id)
 
                 if email and str(email).strip():
                     curr_emails = [e.email.strip().lower() for e in getattr(target_supplier, "emails", []) if getattr(e, "email", None)]
@@ -953,10 +1069,16 @@ class SupplierService:
                         has_changes = True
                         await self.repository.replace_emails(target_supplier.id, [e.strip() for e in email.split(",") if e.strip()])
 
+                active_contacts = [
+                    c for c in getattr(target_supplier, "contacts", []) if getattr(c, "deleted_at", None) is None
+                ]
+
                 if contact_name and str(contact_name).strip():
-                    primary_c = next((c for c in getattr(target_supplier, "contacts", []) if c.is_primary), None)
+                    primary_c = next((c for c in active_contacts if c.is_primary), None)
                     if primary_c:
                         c_up: dict[str, Any] = {}
+                        if contact_salutation and (primary_c.salutation or "").strip() != str(contact_salutation).strip():
+                            c_up["salutation"] = str(contact_salutation).strip()
                         if (primary_c.person_name or "").strip() != str(contact_name).strip():
                             c_up["person_name"] = str(contact_name).strip()
                         if contact_desig and (primary_c.designation or "").strip() != str(contact_desig).strip():
@@ -978,9 +1100,9 @@ class SupplierService:
                             await self.contact_repository.update(primary_c, **c_up)
                     else:
                         has_changes = True
-                        await self.contact_repository.create(
+                        new_primary = await self.contact_repository.create(
                             supplier_id=target_supplier.id,
-                            salutation=None,
+                            salutation=contact_salutation,
                             person_name=str(contact_name).strip(),
                             designation=contact_desig,
                             handling_territory=None,
@@ -988,18 +1110,19 @@ class SupplierService:
                             calling_number=contact_call,
                             whatsapp_number=contact_wa,
                             wechat_number=contact_wc,
-                            email=email,
+                            email=email.split(",")[0].strip() if email else None,
                             is_primary=True,
                         )
+                        active_contacts.append(new_primary)
 
                 if contact_2 and contact_2.get("person_name"):
                     c2_name = str(contact_2["person_name"]).strip()
                     sec_c = next(
-                        (c for c in getattr(target_supplier, "contacts", []) if not c.is_primary and (c.person_name or "").strip().lower() == c2_name.lower()),
+                        (c for c in active_contacts if not c.is_primary and (c.person_name or "").strip().lower() == c2_name.lower()),
                         None,
                     )
                     if sec_c is None:
-                        non_primaries = [c for c in getattr(target_supplier, "contacts", []) if not c.is_primary]
+                        non_primaries = [c for c in active_contacts if not c.is_primary]
                         if len(non_primaries) == 1:
                             sec_c = non_primaries[0]
 
@@ -1048,41 +1171,36 @@ class SupplierService:
                 return ("updated", target_supplier)
 
             # ----------------------------------------------------------
-            # INSERT MODE (or new record in Update mode):
+            # INSERT MODE (fast bulk path reusing pre-fetched master maps)
             # ----------------------------------------------------------
-            # Duplicate check on Company Name
             if batch_key in existing_map:
                 dup_supplier = existing_map[batch_key]
                 raise ConflictException(
                     f"Supplier '{company_name}' already exists in Supplier Master (duplicate company name).",
                     details={"existing": _serialize_supplier_for_compare(dup_supplier)},
                 )
+            if batch_key in trashed_map:
+                trash_id, trash_name = trashed_map[batch_key]
+                raise ConflictException(
+                    f"Supplier '{company_name}' already exists in the Trash.",
+                    details={
+                        "in_trash": True,
+                        "trash_id": str(trash_id),
+                        "entity_type": "Supplier",
+                        "name": trash_name,
+                    },
+                )
 
-            # 1. Strict Country validation (by code or name)
-            country = next(
-                (c for c in all_countries if c.code.upper() == country_raw.upper() or c.name.lower() == country_raw.lower()),
-                None
-            )
+            # 1. Strict Country -> State -> City hierarchy validation (O(1) dict lookup)
+            country = country_by_key.get(country_raw.lower())
             if country is None:
                 raise BadRequestException(f"Country '{country_raw}' does not exist in Country Master.")
 
-            # 2. Strict State validation
-            state = next(
-                (s for s in all_states if s.country_id == country.id and (s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower()))),
-                None
-            )
-            if state is None:
-                state = next((s for s in all_states if s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower())), None)
+            state = state_by_country_key.get((country.id, state_raw.lower()))
             if state is None:
                 raise BadRequestException(f"State '{state_raw}' does not exist in State Master for Country '{country.name}'.")
 
-            # 3. Strict City validation
-            city = next(
-                (c for c in all_cities if c.state_id == state.id and c.name.lower() == city_raw.lower()),
-                None
-            )
-            if city is None:
-                city = next((c for c in all_cities if c.name.lower() == city_raw.lower()), None)
+            city = city_by_state_key.get((state.id, city_raw.lower()))
             if city is None:
                 raise BadRequestException(f"City '{city_raw}' does not exist in City Master for State '{state.name}'.")
 
@@ -1091,45 +1209,80 @@ class SupplierService:
             field_values["city_id"] = city.id
 
             # Strict Category validation
-            category_ids = []
+            category_ids: list[uuid.UUID] = []
             if cat_names_raw:
                 for cn in cat_names_raw.split(","):
                     cn_clean = cn.strip().lower()
                     if not cn_clean:
                         continue
-                    matched_cat = next((c for c in all_cats if c.name.lower() == cn_clean), None)
+                    matched_cat = cat_by_name.get(cn_clean)
                     if not matched_cat:
                         raise BadRequestException(f"Product Category '{cn.strip()}' does not exist in Category Master.")
-                    category_ids.append(matched_cat.id)
-            field_values["category_ids"] = category_ids
+                    if matched_cat.id not in category_ids:
+                        category_ids.append(matched_cat.id)
 
             # Strict Sub-Category validation
-            sub_category_ids = []
+            sub_category_ids: list[uuid.UUID] = []
             if sub_cat_names_raw:
                 for scn in sub_cat_names_raw.split(","):
                     scn_clean = scn.strip().lower()
                     if not scn_clean:
                         continue
-                    matched_sc = next((sc for sc in all_sub_cats if sc.name.lower() == scn_clean), None)
+                    matched_sc = sub_cat_by_name.get(scn_clean)
                     if not matched_sc:
                         raise BadRequestException(f"Product Sub Category '{scn.strip()}' does not exist in Sub Category Master.")
-                    sub_category_ids.append(matched_sc.id)
-            field_values["sub_category_ids"] = sub_category_ids
+                    if matched_sc.id not in sub_category_ids:
+                        sub_category_ids.append(matched_sc.id)
+
+            # Product links (best-effort match against Product Master)
+            product_ids: list[uuid.UUID] = []
+            if prod_names_raw and prod_by_key:
+                for pn in prod_names_raw.split(","):
+                    pn_clean = pn.strip().lower()
+                    if not pn_clean:
+                        continue
+                    matched_prod = prod_by_key.get(pn_clean)
+                    if matched_prod and matched_prod.id not in product_ids:
+                        product_ids.append(matched_prod.id)
 
             self._validate_visit_remarks(
                 field_values.get("visited_factory_office", False), field_values.get("visit_remarks")
             )
 
-            if contact_name:
-                field_values["contact_full_name"] = contact_name
-                field_values["contact_designation"] = contact_desig
-                field_values["contact_calling_number"] = contact_call
-                field_values["contact_whatsapp_number"] = contact_wa
-                field_values["contact_wechat_number"] = contact_wc
-            if email:
-                field_values["emails"] = [e.strip() for e in email.split(",") if e.strip()]
+            # Always preserve contact phone/wechat/salutation/designation even if contact_name is empty
+            field_values["contact_salutation"] = contact_salutation
+            field_values["contact_full_name"] = contact_name
+            field_values["contact_designation"] = contact_desig
+            field_values["contact_calling_number"] = contact_call
+            field_values["contact_whatsapp_number"] = contact_wa
+            field_values["contact_wechat_number"] = contact_wc
 
-            supplier = await self.create(**field_values)
+            emails_list = [e.strip() for e in email.split(",") if e.strip()] if email else []
+
+            supplier = await self.repository.create(**field_values)
+            if category_ids:
+                await self.repository.replace_category_links(supplier.id, category_ids)
+            if sub_category_ids:
+                await self.repository.replace_sub_category_links(supplier.id, sub_category_ids)
+            if product_ids:
+                await self.repository.replace_product_links(supplier.id, product_ids)
+            if emails_list:
+                await self.repository.replace_emails(supplier.id, emails_list)
+
+            if contact_name:
+                await self.contact_repository.create(
+                    supplier_id=supplier.id,
+                    salutation=contact_salutation,
+                    person_name=contact_name,
+                    designation=contact_desig,
+                    handling_territory=None,
+                    country_id=country.id,
+                    calling_number=contact_call,
+                    whatsapp_number=contact_wa,
+                    wechat_number=contact_wc,
+                    email=emails_list[0] if emails_list else None,
+                    is_primary=True,
+                )
 
             if contact_2 and contact_2.get("person_name"):
                 await self.contact_repository.create(
@@ -1151,9 +1304,16 @@ class SupplierService:
             return supplier
 
         summary = await run_import(
-            rows, row_validator=validate_supplier_row, row_creator=_create, dedupe_keys=("company_name",)
+            rows,
+            row_validator=validate_supplier_row,
+            row_creator=_create,
+            dedupe_keys=("company_name",),
+            session=self.repository.session,
         )
         await self._invalidate_cache()
+        for sid in planning_refresh_supplier_ids:
+            await notify_source_record_changed("supplier", sid)
+            await refresh_planning_cells_for_record(self.repository.session, "supplier", sid)
         return summary
 
     async def export_file(self, file_format: str) -> bytes:
@@ -1181,7 +1341,10 @@ class SupplierService:
             sub_cat_names = [sub_categories.get(link.sub_category_id, "") for link in s.sub_category_links if link.sub_category_id in sub_categories]
             prod_names = [products.get(link.product_id, "") for link in s.product_links if link.product_id in products]
 
-            sec_c = next((c for c in getattr(s, "contacts", []) if not c.is_primary), None)
+            sec_c = next(
+                (c for c in getattr(s, "contacts", []) if not c.is_primary and getattr(c, "deleted_at", None) is None),
+                None,
+            )
             sec_name = sec_c.person_name if sec_c else ""
             sec_desig = sec_c.designation if sec_c else ""
             sec_call = sec_c.calling_number if sec_c else ""

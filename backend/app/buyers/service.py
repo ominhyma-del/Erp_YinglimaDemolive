@@ -85,11 +85,6 @@ class BuyerService:
         single-value filter framework, mirroring
         ``SupplierService.list_paginated``.
         """
-        if category_id is None and sub_category_id is None:
-            items, total = await self.repository.paginated_list(query)
-            await self.attach_creator_names(items)
-            return items, total
-
         base_stmt = self.repository._base_select()
         base_stmt = self.repository._apply_search(base_stmt, query.search.normalized)
         base_stmt = self.repository._apply_dynamic_filters(base_stmt, query.filters)
@@ -99,12 +94,17 @@ class BuyerService:
             base_stmt = self.repository.apply_sub_category_filter(base_stmt, sub_category_id)
 
         from sqlalchemy import func, select
+        from sqlalchemy.orm import noload
 
         count_stmt = select(func.count()).select_from(base_stmt.subquery())
         total = (await self.repository.session.execute(count_stmt)).scalar_one()
 
         list_stmt = self.repository._apply_sort(base_stmt, query.sort)
-        list_stmt = list_stmt.offset(query.page.offset).limit(query.page.limit)
+        list_stmt = (
+            list_stmt.options(noload(Buyer.emails), noload(Buyer.contacts))
+            .offset(query.page.offset)
+            .limit(query.page.limit)
+        )
         result = await self.repository.session.execute(list_stmt)
         items = list(result.scalars().unique().all())
         await self.attach_creator_names(items)
@@ -185,11 +185,80 @@ class BuyerService:
             raise BadRequestException("Potential Reason can only be set when Potential is 'No'.")
 
     def _validate_status_transition(self, existing_status: BuyerCurrentStatus | None, new_status: Any) -> None:
-        """Document Notes: "once changed to Existing, then it cannot change back to new, means 1 way only"."""
-        if new_status is None:
-            return
-        if existing_status == BuyerCurrentStatus.EXISTING and new_status == BuyerCurrentStatus.NEW:
-            raise ConflictException("Current Status cannot be changed from 'Existing' back to 'New'.")
+        """Document Notes: "once changed to Existing, then it cannot change back to new, means 1 way only".
+        Also blocks clearing 'Existing' back to None/Select so delete protection cannot be bypassed."""
+        existing_val = existing_status.value if hasattr(existing_status, "value") else str(existing_status or "").lower()
+        new_val = new_status.value if hasattr(new_status, "value") else str(new_status or "").lower()
+        if existing_val == "existing" and new_val != "existing":
+            raise ConflictException("Current Status cannot be changed once set to 'Existing'.")
+
+    async def check_duplicate(
+        self,
+        *,
+        company_name: str | None = None,
+        calling_number: str | None = None,
+        whatsapp_number: str | None = None,
+        exclude_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Lightweight 3-way duplicate check + autocomplete suggestions for Buyer form."""
+        import re
+        from sqlalchemy import select
+        from app.buyers.models import Buyer as BuyerModel
+
+        result: dict[str, Any] = {
+            "company_warning": None,
+            "company_in_trash": False,
+            "calling_warning": None,
+            "whatsapp_warning": None,
+            "suggestions": [],
+        }
+        cleaned_name = (company_name or "").strip()
+        if cleaned_name:
+            existing_name = await self.repository.get_any_by_company_name(cleaned_name, exclude_id=exclude_id)
+            if existing_name is not None:
+                if existing_name.deleted_at is not None:
+                    result["company_warning"] = f"Buyer '{existing_name.company_name}' already exists in Trash."
+                    result["company_in_trash"] = True
+                else:
+                    result["company_warning"] = f"Buyer '{existing_name.company_name}' already exists in Buyer Master."
+
+            escaped = cleaned_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sug_stmt = (
+                select(BuyerModel.id, BuyerModel.company_name, BuyerModel.buyer_type)
+                .where(
+                    BuyerModel.deleted_at.is_(None),
+                    BuyerModel.company_name.ilike(f"%{escaped}%", escape="\\"),
+                )
+                .order_by(BuyerModel.company_name.asc())
+                .limit(8)
+            )
+            if exclude_id is not None:
+                sug_stmt = sug_stmt.where(BuyerModel.id != exclude_id)
+            sug_rows = (await self.repository.session.execute(sug_stmt)).all()
+            result["suggestions"] = [
+                {
+                    "id": str(r.id),
+                    "company_name": r.company_name,
+                    "buyer_type": r.buyer_type,
+                }
+                for r in sug_rows
+            ]
+
+        clean_call = re.sub(r"\D", "", calling_number or "")
+        clean_wa = re.sub(r"\D", "", whatsapp_number or "")
+        if len(clean_call) >= 6:
+            dup_call = await self.repository.find_duplicate(
+                company_name="", calling_number=calling_number, whatsapp_number=None, exclude_id=exclude_id
+            )
+            if dup_call is not None:
+                result["calling_warning"] = dup_call[1]
+        if len(clean_wa) >= 6:
+            dup_wa = await self.repository.find_duplicate(
+                company_name="", calling_number=None, whatsapp_number=whatsapp_number, exclude_id=exclude_id
+            )
+            if dup_wa is not None:
+                result["whatsapp_warning"] = dup_wa[1]
+        return result
 
     def _can_delete(self, buyer: Buyer) -> bool:
         """
@@ -368,23 +437,22 @@ class BuyerService:
                 raise ConflictException(f"{reason}.")
 
         potential = field_values.get("potential", buyer.potential)
-        potential_reason = field_values.get("potential_reason", buyer.potential_reason)
+        pot_str = getattr(potential, "value", potential)
+        if "potential_reason" in field_values:
+            potential_reason = field_values["potential_reason"]
+        elif pot_str is not None and pot_str != "no":
+            potential_reason = None
+            field_values["potential_reason"] = None
+        else:
+            potential_reason = buyer.potential_reason
         self._validate_potential_reason(potential, potential_reason)
 
         if "current_status" in field_values:
             self._validate_status_transition(buyer.current_status, field_values["current_status"])
 
-        # Note: `changes` includes `version` (as a plain key, alongside
-        # any other field) whenever the client sends it, since it's a
-        # normal non-None value at this point -- there is no special
-        # extraction here. BaseRepository.update() is what recognizes a
-        # `version` kwarg and treats it as `expected_version` for the
-        # OCC check (see its docstring), the exact same mechanism
-        # app.users.service.UserService.update_user already relies on.
-        # A version-only payload (no other field actually changed) still
-        # correctly reaches repository.update() and is still checked,
-        # since `version` alone makes `changes` non-empty.
         changes = dict(field_values)
+        if changes.get("version") is None:
+            changes.pop("version", None)
         if changes:
             await self.repository.update(buyer, **changes)
 
@@ -434,6 +502,7 @@ class BuyerService:
             elif "contact_full_name" in field_values and not new_name:
                 # User explicitly cleared the primary contact name from the main form
                 if primary is not None:
+                    await self.contact_repository.update(primary, is_primary=False)
                     await self.contact_repository.delete(primary)
             elif primary is not None:
                 contact_updates = {}
@@ -459,8 +528,7 @@ class BuyerService:
     async def update_current_status(self, buyer_id: uuid.UUID, current_status: Any) -> Buyer:
         """List-view inline "editable dropdown" for Current Status."""
         buyer = await self.get_by_id_or_raise(buyer_id)
-        if current_status is not None:
-            self._validate_status_transition(buyer.current_status, current_status)
+        self._validate_status_transition(buyer.current_status, current_status)
         await self.repository.update(buyer, current_status=current_status)
         await self._invalidate_cache()
         await notify_source_record_changed("buyer", buyer_id)
@@ -481,8 +549,11 @@ class BuyerService:
     async def update_potential(self, buyer_id: uuid.UUID, potential: Any) -> Buyer:
         """List-view inline "editable dropdown" for Potential."""
         buyer = await self.get_by_id_or_raise(buyer_id)
-        self._validate_potential_reason(potential, buyer.potential_reason)
-        await self.repository.update(buyer, potential=potential)
+        pot_val = getattr(potential, "value", potential)
+        updates: dict[str, Any] = {"potential": potential}
+        if pot_val != "no" and buyer.potential_reason:
+            updates["potential_reason"] = None
+        await self.repository.update(buyer, **updates)
         await self._invalidate_cache()
         return buyer
 
@@ -533,6 +604,27 @@ class BuyerService:
         email: str | None,
     ) -> None:
         """Sync primary contact fields into the buyer profile row and its email roster."""
+        if calling_number or whatsapp_number:
+            dup_match = await self.repository.find_duplicate(
+                company_name=buyer.company_name,
+                calling_number=calling_number,
+                whatsapp_number=whatsapp_number,
+                exclude_id=buyer.id,
+            )
+            if dup_match is not None:
+                duplicate, reason = dup_match
+                if hasattr(duplicate, "deleted_at") and duplicate.deleted_at is not None:
+                    raise ConflictException(
+                        f"{reason} (currently in Trash).",
+                        details={
+                            "in_trash": True,
+                            "trash_id": str(duplicate.id),
+                            "entity_type": "Buyer",
+                            "name": duplicate.company_name,
+                        },
+                    )
+                raise ConflictException(f"{reason}.")
+
         await self.repository.update(
             buyer,
             contact_salutation=salutation,
@@ -542,14 +634,14 @@ class BuyerService:
             contact_whatsapp_number=whatsapp_number,
         )
         if email and email.strip():
-            clean_email = email.strip()
-            existing_emails = [e.email for e in buyer.emails] if buyer.emails else []
-            if clean_email not in existing_emails:
-                await self.repository.replace_emails(buyer.id, [clean_email] + existing_emails)
-            else:
-                reordered = [clean_email] + [e for e in existing_emails if e != clean_email]
-                await self.repository.replace_emails(buyer.id, reordered)
-            await self.repository.session.refresh(buyer, ["emails"])
+            new_emails = [e.strip() for e in email.split(",") if e.strip()]
+            if new_emails:
+                existing_emails = [e.email for e in buyer.emails] if buyer.emails else []
+                merged = list(new_emails) + [
+                    e for e in existing_emails if e.lower() not in {ne.lower() for ne in new_emails}
+                ]
+                await self.repository.replace_emails(buyer.id, merged)
+                await self.repository.session.refresh(buyer, ["emails"])
 
     async def add_contact(self, buyer_id: uuid.UUID, **field_values: Any) -> BuyerContact:
         """Add a contact person to a buyer (document: "Add Contacts of Buyer (Client)")."""
@@ -606,12 +698,20 @@ class BuyerService:
             await self._validate_country(field_values["country_id"])
 
         explicit_is_primary = field_values.get("is_primary")
+        if explicit_is_primary is False and contact.is_primary:
+            raise BadRequestException(
+                "Cannot directly demote the primary contact; promote another contact as Primary instead."
+            )
         if explicit_is_primary is True and not contact.is_primary:
             existing_primary = await self.contact_repository.get_primary_contact(buyer_id)
             if existing_primary and existing_primary.id != contact.id:
                 await self.contact_repository.update(existing_primary, is_primary=False)
 
-        changes = {k: v for k, v in field_values.items() if v is not None}
+        changes = {
+            k: v
+            for k, v in field_values.items()
+            if not (k in ("person_name", "is_primary") and v is None)
+        }
         if changes:
             await self.contact_repository.update(contact, **changes)
 
@@ -694,7 +794,10 @@ class BuyerService:
             potential_str = b.potential.value.upper() if hasattr(b.potential, "value") else str(b.potential or "").upper()
             grade_str = f"Grade {b.buyer_grade.value.upper()}" if hasattr(b.buyer_grade, "value") else (f"Grade {b.buyer_grade}" if b.buyer_grade else "")
 
-            sec_c = next((c for c in getattr(b, "contacts", []) if not c.is_primary), None)
+            sec_c = next(
+                (c for c in getattr(b, "contacts", []) if not c.is_primary and getattr(c, "deleted_at", None) is None),
+                None,
+            )
 
             rows.append(
                 {
@@ -749,6 +852,24 @@ class BuyerService:
         all_cats = await self.category_repository.list_all()
         all_sub_cats = await self.sub_category_repository.list_all()
 
+        country_by_key: dict[str, Any] = {}
+        for c in all_countries:
+            if c.code:
+                country_by_key[c.code.strip().lower()] = c
+            if c.name:
+                country_by_key[c.name.strip().lower()] = c
+
+        state_by_country_key: dict[tuple[uuid.UUID, str], Any] = {}
+        state_by_id = {s.id: s for s in all_states}
+        for s in all_states:
+            if s.name:
+                state_by_country_key[(s.country_id, s.name.strip().lower())] = s
+            if s.code:
+                state_by_country_key[(s.country_id, s.code.strip().lower())] = s
+
+        cat_by_name = {c.name.strip().lower(): c for c in all_cats if c.name}
+        sub_cat_by_name = {sc.name.strip().lower(): sc for sc in all_sub_cats if sc.name}
+
         bt_result = await self.repository.session.execute(select(BuyerType))
         all_buyer_types = list(bt_result.scalars().all())
         valid_buyer_type_map = {bt.name.strip().lower(): bt.name for bt in all_buyer_types}
@@ -773,6 +894,22 @@ class BuyerService:
                 if len(digits) >= 6:
                     existing_whatsapp_map[digits] = b
 
+        trashed_res = await self.repository.session.execute(
+            select(Buyer.id, Buyer.company_name, Buyer.contact_calling_number, Buyer.contact_whatsapp_number).where(
+                Buyer.deleted_at.is_not(None)
+            )
+        )
+        trashed_name_map: dict[str, tuple[uuid.UUID, str]] = {}
+        trashed_phone_map: dict[str, tuple[uuid.UUID, str]] = {}
+        for tr in trashed_res.all():
+            if tr.company_name:
+                trashed_name_map[tr.company_name.strip().lower()] = (tr.id, tr.company_name)
+            for p_raw in (tr.contact_calling_number, tr.contact_whatsapp_number):
+                if p_raw:
+                    pd = re.sub(r"\D", "", p_raw)
+                    if len(pd) >= 6:
+                        trashed_phone_map[pd] = (tr.id, tr.company_name or "")
+
         def _serialize_buyer_for_compare(b: Buyer) -> dict[str, Any]:
             return {
                 "Company Name": b.company_name,
@@ -783,7 +920,7 @@ class BuyerService:
                 "Status": "Active" if b.is_active else "Inactive",
             }
 
-        seen_in_batch = set()
+        seen_in_batch: set[str] = set()
 
         async def _create(field_values: dict[str, Any]) -> Buyer | tuple[str, Buyer]:
             company_name = field_values["company_name"].strip()
@@ -807,7 +944,7 @@ class BuyerService:
                 raise ConflictException(f"Buyer '{company_name}' appears multiple times in the import file (duplicate).")
 
             # ----------------------------------------------------------
-            # UPDATE EXISTING MODE: If buyer exists by company name, safely update
+            # UPDATE EXISTING MODE: Validate everything BEFORE mutating
             # ----------------------------------------------------------
             if update_existing and batch_key in existing_name_map:
                 target_buyer = existing_name_map[batch_key]
@@ -831,10 +968,7 @@ class BuyerService:
                 # Strict Country validation if provided
                 target_country_id = target_buyer.country_id
                 if country_raw and country_raw.strip():
-                    matched_country = next(
-                        (c for c in all_countries if c.code.upper() == country_raw.upper() or c.name.lower() == country_raw.lower()),
-                        None,
-                    )
+                    matched_country = country_by_key.get(country_raw.lower())
                     if matched_country is None:
                         raise BadRequestException(f"Country '{country_raw}' does not exist in Country Master.")
                     if target_buyer.country_id != matched_country.id:
@@ -842,18 +976,20 @@ class BuyerService:
                         has_changes = True
                     target_country_id = matched_country.id
 
-                # State validation if provided
+                # Strict State-in-Country validation (no cross-country fallback)
                 if state_raw:
-                    s_match = next(
-                        (s for s in all_states if s.country_id == target_country_id and (s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower()))),
-                        None,
-                    )
+                    s_match = state_by_country_key.get((target_country_id, state_raw.lower()))
                     if s_match is None:
-                        s_match = next((s for s in all_states if s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower())), None)
-                    if s_match is None:
-                        raise BadRequestException(f"State '{state_raw}' does not exist in State Master.")
+                        raise BadRequestException(
+                            f"State '{state_raw}' does not exist in State Master for the selected Country."
+                        )
                     if target_buyer.state_id != s_match.id:
                         update_kwargs["state_id"] = s_match.id
+                        has_changes = True
+                elif "country_id" in update_kwargs and target_buyer.state_id is not None:
+                    existing_st = state_by_id.get(target_buyer.state_id)
+                    if existing_st is not None and existing_st.country_id != target_country_id:
+                        update_kwargs["state_id"] = None
                         has_changes = True
 
                 # Category validation if provided
@@ -865,10 +1001,11 @@ class BuyerService:
                         cn_clean = cn.strip().lower()
                         if not cn_clean:
                             continue
-                        matched_cat = next((c for c in all_cats if c.name.lower() == cn_clean), None)
+                        matched_cat = cat_by_name.get(cn_clean)
                         if not matched_cat:
                             raise BadRequestException(f"Product Category '{cn.strip()}' does not exist in Category Master.")
-                        category_ids.append(matched_cat.id)
+                        if matched_cat.id not in category_ids:
+                            category_ids.append(matched_cat.id)
                     curr_cat_ids = {link.category_id for link in getattr(target_buyer, "category_links", [])}
                     if set(category_ids) != curr_cat_ids:
                         category_changed = True
@@ -883,10 +1020,11 @@ class BuyerService:
                         scn_clean = scn.strip().lower()
                         if not scn_clean:
                             continue
-                        matched_sc = next((sc for sc in all_sub_cats if sc.name.lower() == scn_clean), None)
+                        matched_sc = sub_cat_by_name.get(scn_clean)
                         if not matched_sc:
                             raise BadRequestException(f"Product Sub Category '{scn.strip()}' does not exist in Sub Category Master.")
-                        sub_category_ids.append(matched_sc.id)
+                        if matched_sc.id not in sub_category_ids:
+                            sub_category_ids.append(matched_sc.id)
                     curr_sc_ids = {link.sub_category_id for link in getattr(target_buyer, "sub_category_links", [])}
                     if set(sub_category_ids) != curr_sc_ids:
                         sub_category_changed = True
@@ -954,10 +1092,21 @@ class BuyerService:
                             update_kwargs[k] = v
                             has_changes = True
 
-                # Validate potential_reason if potential is updated
-                if "potential" in update_kwargs:
-                    pot_val = update_kwargs["potential"]
-                    pot_reason = update_kwargs.get("potential_reason", target_buyer.potential_reason)
+                # Enforce 1-way status transition lock in Update mode
+                if "current_status" in update_kwargs:
+                    self._validate_status_transition(target_buyer.current_status, update_kwargs["current_status"])
+
+                # Validate potential_reason whenever either potential OR potential_reason changes
+                if "potential" in update_kwargs or "potential_reason" in update_kwargs:
+                    pot_val = update_kwargs.get("potential", target_buyer.potential)
+                    pot_str = getattr(pot_val, "value", pot_val)
+                    if "potential_reason" in update_kwargs:
+                        pot_reason = update_kwargs["potential_reason"]
+                    elif pot_str is not None and pot_str != "no":
+                        pot_reason = None
+                        update_kwargs["potential_reason"] = None
+                    else:
+                        pot_reason = target_buyer.potential_reason
                     self._validate_potential_reason(pot_val, pot_reason)
 
                 # Emails check
@@ -968,6 +1117,10 @@ class BuyerService:
                     if sorted(curr_emails) != sorted(new_emails):
                         emails_changed = True
                         has_changes = True
+
+                active_contacts = [
+                    c for c in getattr(target_buyer, "contacts", []) if getattr(c, "deleted_at", None) is None
+                ]
 
                 # Update primary contact if contact name was supplied in this row
                 contact_name = field_values.get("contact_full_name")
@@ -983,7 +1136,7 @@ class BuyerService:
                         update_kwargs["contact_designation"] = str(field_values["contact_designation"]).strip()
                         has_changes = True
 
-                    primary_contact = next((c for c in getattr(target_buyer, "contacts", []) if c.is_primary and getattr(c, "deleted_at", None) is None), None)
+                    primary_contact = next((c for c in active_contacts if c.is_primary), None)
                     if primary_contact is None:
                         primary_contact = await self.contact_repository.get_primary_contact(target_buyer.id)
 
@@ -1004,7 +1157,7 @@ class BuyerService:
                             await self.contact_repository.update(primary_contact, **c_updates)
                     else:
                         has_changes = True
-                        await self.contact_repository.create(
+                        new_pc = await self.contact_repository.create(
                             buyer_id=target_buyer.id,
                             salutation=field_values.get("contact_salutation"),
                             person_name=clean_cname,
@@ -1015,16 +1168,17 @@ class BuyerService:
                             email=None,
                             is_primary=True,
                         )
+                        active_contacts.append(new_pc)
 
-                # Update / create secondary contact if contact_person_2 was supplied in this row
+                # Update / create secondary contact (strictly non-deleted contacts only)
                 if contact_person_2 and str(contact_person_2).strip():
                     c2_name = str(contact_person_2).strip()
                     sec_c = next(
-                        (c for c in getattr(target_buyer, "contacts", []) if not c.is_primary and (c.person_name or "").strip().lower() == c2_name.lower()),
+                        (c for c in active_contacts if not c.is_primary and (c.person_name or "").strip().lower() == c2_name.lower()),
                         None,
                     )
                     if sec_c is None:
-                        non_primaries = [c for c in getattr(target_buyer, "contacts", []) if not c.is_primary]
+                        non_primaries = [c for c in active_contacts if not c.is_primary]
                         if len(non_primaries) == 1:
                             sec_c = non_primaries[0]
 
@@ -1076,17 +1230,23 @@ class BuyerService:
                 return ("updated", target_buyer)
 
             # ----------------------------------------------------------
-            # INSERT MODE (or new record in Update mode):
+            # INSERT MODE (fast bulk path reusing pre-fetched master maps)
             # ----------------------------------------------------------
-            # 1. Company Name Duplicate Check
+            # 1. Company Name Duplicate Check (Active + Trash)
             if batch_key in existing_name_map:
                 dup = existing_name_map[batch_key]
                 raise ConflictException(
                     f"Buyer '{company_name}' already exists in Buyer Master (duplicate company name).",
                     details={"existing": _serialize_buyer_for_compare(dup)},
                 )
+            if batch_key in trashed_name_map:
+                tid, tname = trashed_name_map[batch_key]
+                raise ConflictException(
+                    f"Buyer '{company_name}' already exists in the Trash.",
+                    details={"in_trash": True, "trash_id": str(tid), "entity_type": "Buyer", "name": tname},
+                )
 
-            # 2. Calling Number Duplicate Check
+            # 2. Calling Number Duplicate Check (Active + Trash)
             clean_call = re.sub(r"\D", "", calling_num) if calling_num else ""
             if clean_call and len(clean_call) >= 6:
                 if clean_call in existing_calling_map:
@@ -1101,8 +1261,14 @@ class BuyerService:
                         f"Calling number '{calling_num}' already exists as WhatsApp number in Buyer Master (used by '{dup.company_name}').",
                         details={"existing": _serialize_buyer_for_compare(dup)},
                     )
+                if clean_call in trashed_phone_map:
+                    tid, tname = trashed_phone_map[clean_call]
+                    raise ConflictException(
+                        f"Calling number '{calling_num}' already exists in Trash (used by '{tname}').",
+                        details={"in_trash": True, "trash_id": str(tid), "entity_type": "Buyer", "name": tname},
+                    )
 
-            # 3. WhatsApp Number Duplicate Check
+            # 3. WhatsApp Number Duplicate Check (Active + Trash)
             clean_wa = re.sub(r"\D", "", wa_num) if wa_num else ""
             if clean_wa and len(clean_wa) >= 6:
                 if clean_wa in existing_whatsapp_map:
@@ -1117,6 +1283,12 @@ class BuyerService:
                         f"WhatsApp number '{wa_num}' already exists as Calling number in Buyer Master (used by '{dup.company_name}').",
                         details={"existing": _serialize_buyer_for_compare(dup)},
                     )
+                if clean_wa in trashed_phone_map:
+                    tid, tname = trashed_phone_map[clean_wa]
+                    raise ConflictException(
+                        f"WhatsApp number '{wa_num}' already exists in Trash (used by '{tname}').",
+                        details={"in_trash": True, "trash_id": str(tid), "entity_type": "Buyer", "name": tname},
+                    )
 
             # Strict Buyer Type validation
             buyer_type_raw = field_values.get("buyer_type")
@@ -1130,57 +1302,73 @@ class BuyerService:
                     )
                 field_values["buyer_type"] = matched_bt
 
-            # Strict Country validation
-            country = next(
-                (c for c in all_countries if c.code.upper() == country_raw.upper() or c.name.lower() == country_raw.lower()),
-                None
-            )
+            # Strict Country -> State hierarchy validation (O(1) dict lookup, no cross-country fallback)
+            country = country_by_key.get(country_raw.lower())
             if country is None:
                 raise BadRequestException(f"Country '{country_raw}' does not exist in Country Master.")
             field_values["country_id"] = country.id
 
-            # State validation if provided
             if state_raw:
-                s_match = next(
-                    (s for s in all_states if s.country_id == country.id and (s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower()))),
-                    None,
-                )
+                s_match = state_by_country_key.get((country.id, state_raw.lower()))
                 if s_match is None:
-                    s_match = next((s for s in all_states if s.name.lower() == state_raw.lower() or (s.code and s.code.lower() == state_raw.lower())), None)
-                if s_match is None:
-                    raise BadRequestException(f"State '{state_raw}' does not exist in State Master.")
+                    raise BadRequestException(
+                        f"State '{state_raw}' does not exist in State Master for Country '{country.name}'."
+                    )
                 field_values["state_id"] = s_match.id
 
             # Strict Category validation
-            category_ids = []
+            category_ids_ins: list[uuid.UUID] = []
             if cat_names_raw:
                 for cn in cat_names_raw.split(","):
                     cn_clean = cn.strip().lower()
                     if not cn_clean:
                         continue
-                    matched_cat = next((c for c in all_cats if c.name.lower() == cn_clean), None)
+                    matched_cat = cat_by_name.get(cn_clean)
                     if not matched_cat:
                         raise BadRequestException(f"Product Category '{cn.strip()}' does not exist in Category Master.")
-                    category_ids.append(matched_cat.id)
-            field_values["category_ids"] = category_ids
+                    if matched_cat.id not in category_ids_ins:
+                        category_ids_ins.append(matched_cat.id)
 
             # Strict Sub-Category validation
-            sub_category_ids = []
+            sub_category_ids_ins: list[uuid.UUID] = []
             if sub_cat_names_raw:
                 for scn in sub_cat_names_raw.split(","):
                     scn_clean = scn.strip().lower()
                     if not scn_clean:
                         continue
-                    matched_sc = next((sc for sc in all_sub_cats if sc.name.lower() == scn_clean), None)
+                    matched_sc = sub_cat_by_name.get(scn_clean)
                     if not matched_sc:
                         raise BadRequestException(f"Product Sub Category '{scn.strip()}' does not exist in Sub Category Master.")
-                    sub_category_ids.append(matched_sc.id)
-            field_values["sub_category_ids"] = sub_category_ids
-            field_values["emails"] = emails or []
+                    if matched_sc.id not in sub_category_ids_ins:
+                        sub_category_ids_ins.append(matched_sc.id)
 
+            self._validate_potential_reason(field_values.get("potential"), field_values.get("potential_reason"))
+
+            emails_ins = emails or []
             if created_by_id is not None:
                 field_values["created_by_id"] = created_by_id
-            buyer = await self.create(**field_values)
+
+            # Fast direct insert (avoids per-row self.create() re-queries, unindexed scans, and cache flushes)
+            buyer = await self.repository.create(**field_values)
+            if category_ids_ins:
+                await self.repository.replace_category_links(buyer.id, category_ids_ins)
+            if sub_category_ids_ins:
+                await self.repository.replace_sub_category_links(buyer.id, sub_category_ids_ins)
+            if emails_ins:
+                await self.repository.replace_emails(buyer.id, emails_ins)
+
+            if field_values.get("contact_full_name"):
+                await self.contact_repository.create(
+                    buyer_id=buyer.id,
+                    salutation=field_values.get("contact_salutation"),
+                    person_name=field_values["contact_full_name"],
+                    designation=field_values.get("contact_designation"),
+                    country_id=country.id,
+                    calling_number=field_values.get("contact_calling_number"),
+                    whatsapp_number=field_values.get("contact_whatsapp_number"),
+                    email=emails_ins[0] if emails_ins else None,
+                    is_primary=True,
+                )
 
             # Secondary contact if provided in import
             if contact_person_2 and str(contact_person_2).strip():
@@ -1189,7 +1377,7 @@ class BuyerService:
                     salutation=None,
                     person_name=str(contact_person_2).strip(),
                     designation=str(designation_2).strip() if designation_2 else None,
-                    country_id=buyer.country_id,
+                    country_id=country.id,
                     calling_number=calling_number_2,
                     whatsapp_number=whatsapp_number_2,
                     email=None,
@@ -1204,6 +1392,11 @@ class BuyerService:
                 existing_whatsapp_map[clean_wa] = buyer
             return buyer
 
-        summary = await run_import(rows, row_validator=validate_buyer_row, row_creator=_create)
+        summary = await run_import(
+            rows,
+            row_validator=validate_buyer_row,
+            row_creator=_create,
+            session=self.repository.session,
+        )
         await self._invalidate_cache()
-        return summary
+        return summary

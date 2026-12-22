@@ -29,6 +29,29 @@ def _phone_validator(field_label: str):
     return _validate
 
 
+def _validate_safe_media_urls(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    cleaned: list[str] = []
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        url = raw.strip()
+        if not url:
+            continue
+        lower = url.lower()
+        if not (
+            lower.startswith("https://")
+            or lower.startswith("http://")
+            or lower.startswith("/uploads/")
+            or lower.startswith("/static/uploads/")
+            or lower.startswith("/api/v1/uploads/")
+        ):
+            raise ValueError("Media URL must use http(s):// or a valid /uploads/ path.")
+        cleaned.append(url)
+    return cleaned
+
+
 # ---------------------------------------------------------------------------
 # Contacts ("Add Contacts Form/List")
 # ---------------------------------------------------------------------------
@@ -173,12 +196,14 @@ class SupplierCreate(BaseModel):
 
     _validate_calling = field_validator("contact_calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("contact_whatsapp_number")(_phone_validator("WhatsApp number"))
+    _validate_media = field_validator("visit_media")(_validate_safe_media_urls)
 
 
 
 class SupplierUpdate(BaseModel):
     """Payload to update an existing supplier profile. All fields optional (partial update)."""
 
+    version: int | None = None
     company_name: str | None = Field(default=None, min_length=1, max_length=255)
     category_ids: list[uuid.UUID] | None = None
     supplier_type: str | None = None
@@ -233,6 +258,7 @@ class SupplierUpdate(BaseModel):
 
     _validate_calling = field_validator("contact_calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("contact_whatsapp_number")(_phone_validator("WhatsApp number"))
+    _validate_media = field_validator("visit_media")(_validate_safe_media_urls)
 
 
 
@@ -306,6 +332,7 @@ class SupplierRead(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+    version: int = 1
 
     # Derived / joined data, populated by the service layer before serialization.
     emails: list[str] = Field(default_factory=list)
@@ -333,6 +360,7 @@ class SupplierListItemRead(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+    version: int = 1
 
     category_ids: list[uuid.UUID] = Field(default_factory=list)
     sub_category_ids: list[uuid.UUID] = Field(default_factory=list)

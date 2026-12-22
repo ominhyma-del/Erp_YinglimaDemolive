@@ -18,6 +18,10 @@
  * Preserved across components and re-renders during the user session.
  */
 const globalCache: Record<string, Record<string, string>> = {};
+/** Negative cache for IDs that returned 404/null so deleted master rows never trigger infinite refetch loops. */
+const unresolvedCache: Record<string, Set<string>> = {};
+/** In-flight promise tracking per tableKey -> id so concurrent callers share one request instead of storming. */
+const inFlightByTable: Record<string, Map<string, Promise<void>>> = {};
 
 export type NameFetcher = (ids: string[]) => Promise<[string, string][]>;
 
@@ -41,13 +45,18 @@ export function createNameResolver(
       if (!id || !name) return;
       globalCache[tableKey] = globalCache[tableKey] || {};
       globalCache[tableKey][id] = name;
+      unresolvedCache[tableKey]?.delete(id);
     },
 
     clear(tableKey) {
       if (tableKey) {
         delete globalCache[tableKey];
+        delete unresolvedCache[tableKey];
+        delete inFlightByTable[tableKey];
       } else {
         Object.keys(globalCache).forEach((k) => delete globalCache[k]);
+        Object.keys(unresolvedCache).forEach((k) => delete unresolvedCache[k]);
+        Object.keys(inFlightByTable).forEach((k) => delete inFlightByTable[k]);
       }
     },
 
@@ -55,18 +64,64 @@ export function createNameResolver(
       const fetcher = fetchers[tableKey];
       if (!fetcher) return;
       globalCache[tableKey] = globalCache[tableKey] || {};
+      unresolvedCache[tableKey] = unresolvedCache[tableKey] || new Set();
+      inFlightByTable[tableKey] = inFlightByTable[tableKey] || new Map();
+
       const table = globalCache[tableKey];
-      const missing = [...new Set(ids)].filter(
-        (id): id is string => Boolean(id) && !(id as string in table)
+      const unresolved = unresolvedCache[tableKey];
+      const inFlight = inFlightByTable[tableKey];
+
+      const uniqueValid = [...new Set(ids)].filter(
+        (id): id is string => Boolean(id) && !(id as string in table) && !unresolved.has(id as string)
       );
-      if (!missing.length) return;
-      try {
-        const pairs = await fetcher(missing);
-        for (const [id, label] of pairs) {
-          table[id] = label;
+      if (!uniqueValid.length) return;
+
+      const waitPromises: Promise<void>[] = [];
+      const toFetch: string[] = [];
+      for (const id of uniqueValid) {
+        const existingPromise = inFlight.get(id);
+        if (existingPromise) {
+          waitPromises.push(existingPromise);
+        } else {
+          toFetch.push(id);
         }
-      } catch {
-        /* best-effort -- fallback shown for unresolved ids */
+      }
+
+      if (toFetch.length > 0) {
+        const batchPromise = (async () => {
+          try {
+            const pairs = await fetcher(toFetch);
+            const foundIds = new Set<string>();
+            for (const [id, label] of pairs) {
+              if (id && label) {
+                table[id] = label;
+                foundIds.add(id);
+                unresolved.delete(id);
+              }
+            }
+            // Mark any requested IDs still missing after fetch as unresolved (prevents infinite re-fetch loops)
+            for (const id of toFetch) {
+              if (!foundIds.has(id) && !(id in table)) {
+                unresolved.add(id);
+              }
+            }
+          } catch {
+            /* best-effort -- fallback shown for unresolved ids */
+          } finally {
+            for (const id of toFetch) {
+              inFlight.delete(id);
+            }
+          }
+        })();
+
+        for (const id of toFetch) {
+          inFlight.set(id, batchPromise);
+        }
+        waitPromises.push(batchPromise);
+      }
+
+      if (waitPromises.length > 0) {
+        await Promise.all(waitPromises);
       }
     },
   };

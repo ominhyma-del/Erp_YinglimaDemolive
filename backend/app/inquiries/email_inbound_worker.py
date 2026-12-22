@@ -402,8 +402,8 @@ class EmailInboundWorker:
             from app.suppliers.models import SupplierContact, SupplierEmail
 
             # 1. Determine Outbound (Company/Salesperson) vs Inbound (Supplier)
-            smtp_user = os.getenv("SMTP_USER", "").lower().strip()
-            is_outbound = bool(smtp_user and (sender_email == smtp_user or "om1inhyma" in sender_email or "yinglima" in sender_email))
+            smtp_user = (getattr(settings, "SMTP_USER", "") or os.getenv("SMTP_USER", "")).lower().strip()
+            is_outbound = bool(smtp_user and sender_email == smtp_user)
 
             # 2. Match Supplier in ERP
             supplier: Supplier | None = None
@@ -413,7 +413,7 @@ class EmailInboundWorker:
                 to_emails = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", to_raw)
                 for rec_email in to_emails:
                     rec_clean = rec_email.strip().lower()
-                    if rec_clean and rec_clean != smtp_user and "om1inhyma" not in rec_clean:
+                    if rec_clean and rec_clean != smtp_user:
                         s_email_res = await session.execute(
                             select(SupplierEmail).where(SupplierEmail.email.ilike(rec_clean))
                         )
@@ -850,6 +850,9 @@ class EmailInboundWorker:
 
             quote_supplier_id = supplier.id
 
+            if not getattr(ai_result, "is_quotation_detected", False):
+                return
+
             quotes_to_process = ai_result.quotes if ai_result.quotes else []
             if not quotes_to_process and ai_result.unit_price:
                 quotes_to_process = [{
@@ -873,6 +876,7 @@ class EmailInboundWorker:
 
                 # Match exact product line item from this consignment if specified
                 q_item_id = resolved_item_id
+                matched_c_item = target_matched_item
                 raw_pcode = str(q_dict.get("product_code") or "").lower()
                 q_pcode = re.sub(r"[^a-z0-9]", "", raw_pcode)
                 q_pname = str(q_dict.get("product_name") or "").lower().strip()
@@ -882,6 +886,7 @@ class EmailInboundWorker:
                     if (q_pcode and cp_code and (q_pcode == cp_code or q_pcode in cp_code or cp_code in q_pcode)) or \
                        (q_pname and len(q_pname) > 4 and (q_pname in cp_name or cp_name in q_pname)):
                         q_item_id = c_item.id
+                        matched_c_item = c_item
                         break
 
                 # Final check before creating quotation row
@@ -895,7 +900,7 @@ class EmailInboundWorker:
                 if existing_check.scalars().first():
                     continue
 
-                quoted_qty = float(q_dict.get("quantity") or target_matched_item.quantity or 1.0)
+                quoted_qty = float(q_dict.get("quantity") or matched_c_item.quantity or 1.0)
                 quoted_unit_price = float(unit_p)
                 quote_currency = str(q_dict.get("currency") or ai_result.currency or "CNY")
                 total_cost = round(quoted_qty * quoted_unit_price, 2)

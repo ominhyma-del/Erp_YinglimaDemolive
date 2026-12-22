@@ -46,6 +46,7 @@ export function NotificationSettings() {
   const [modalUserIds, setModalUserIds] = useState<string[]>([]);
   const [modalIsActive, setModalIsActive] = useState<boolean>(true);
   const [saving, setSaving] = useState(false);
+  const [busyRuleKeys, setBusyRuleKeys] = useState<Set<string>>(() => new Set());
   const [userSearch, setUserSearch] = useState("");
 
   const fetchData = useCallback(async () => {
@@ -86,6 +87,7 @@ export function NotificationSettings() {
       setUsers(
         userList.map((u) => ({
           id: String(u.id),
+          username: u.username,
           display_name: u.display_name,
           full_name: u.full_name,
           first_name: u.first_name,
@@ -114,7 +116,7 @@ export function NotificationSettings() {
     const map = new Map<string, string>();
     users.forEach((u) => {
       const full = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
-      map.set(u.id, u.display_name || u.full_name || full || u.email || "Unnamed");
+      map.set(u.id, u.display_name || u.full_name || full || u.username || u.email || "Unnamed");
     });
     return map;
   }, [users]);
@@ -150,41 +152,73 @@ export function NotificationSettings() {
   };
 
   const handleToggleActiveQuick = async (rule: NotificationRule) => {
+    if (busyRuleKeys.has(rule.event_key)) return;
+    setBusyRuleKeys((prev) => new Set(prev).add(rule.event_key));
+    setError(null);
     try {
-      await apiPut(`/notifications/rules/${rule.event_key}`, {
+      const res = await apiPut<NotificationRule>(`/notifications/rules/${rule.event_key}`, {
         is_active: !rule.is_active,
       });
+      const updated = res?.data;
       setRules((prev) =>
-        prev.map((r) => (r.id === rule.id ? { ...r, is_active: !r.is_active } : r))
+        prev.map((r) => (r.id === rule.id ? (updated || { ...r, is_active: !r.is_active }) : r))
       );
     } catch (err) {
       setError(err);
+    } finally {
+      setBusyRuleKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(rule.event_key);
+        return next;
+      });
     }
   };
 
   const handleRemoveRoleQuick = async (rule: NotificationRule, roleIdToRemove: string) => {
+    if (busyRuleKeys.has(rule.event_key)) return;
+    setBusyRuleKeys((prev) => new Set(prev).add(rule.event_key));
     setError(null);
     try {
       const nextRoleIds = (rule.role_ids || []).filter((id) => id !== roleIdToRemove);
-      await apiPut(`/notifications/rules/${rule.event_key}`, {
+      const res = await apiPut<NotificationRule>(`/notifications/rules/${rule.event_key}`, {
         role_ids: nextRoleIds,
       });
-      await fetchData();
+      const updated = res?.data;
+      setRules((prev) =>
+        prev.map((r) => (r.id === rule.id ? (updated || { ...r, role_ids: nextRoleIds }) : r))
+      );
     } catch (err) {
       setError(err);
+    } finally {
+      setBusyRuleKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(rule.event_key);
+        return next;
+      });
     }
   };
 
   const handleRemoveUserQuick = async (rule: NotificationRule, userIdToRemove: string) => {
+    if (busyRuleKeys.has(rule.event_key)) return;
+    setBusyRuleKeys((prev) => new Set(prev).add(rule.event_key));
     setError(null);
     try {
       const nextUserIds = (rule.user_ids || []).filter((id) => id !== userIdToRemove);
-      await apiPut(`/notifications/rules/${rule.event_key}`, {
+      const res = await apiPut<NotificationRule>(`/notifications/rules/${rule.event_key}`, {
         user_ids: nextUserIds,
       });
-      await fetchData();
+      const updated = res?.data;
+      setRules((prev) =>
+        prev.map((r) => (r.id === rule.id ? (updated || { ...r, user_ids: nextUserIds }) : r))
+      );
     } catch (err) {
       setError(err);
+    } finally {
+      setBusyRuleKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(rule.event_key);
+        return next;
+      });
     }
   };
 
@@ -205,7 +239,7 @@ export function NotificationSettings() {
 
     return users.filter((u) => {
       const full = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
-      const combined = `${u.display_name || ""} ${u.full_name || ""} ${full} ${u.email || ""} ${u.first_name || ""} ${u.last_name || ""}`.toLowerCase();
+      const combined = `${u.username || ""} ${u.display_name || ""} ${u.full_name || ""} ${full} ${u.email || ""} ${u.first_name || ""} ${u.last_name || ""}`.toLowerCase();
       return tokens.every((token) => combined.includes(token));
     });
   }, [users, userSearch]);
@@ -381,18 +415,19 @@ export function NotificationSettings() {
                                   {canManage && (
                                     <button
                                       type="button"
+                                      disabled={busyRuleKeys.has(rule.event_key)}
                                       onClick={() => void handleRemoveRoleQuick(rule, rid)}
                                       title="Remove department from this rule"
                                       style={{
                                         border: "none",
                                         background: "transparent",
                                         color: "inherit",
-                                        cursor: "pointer",
+                                        cursor: busyRuleKeys.has(rule.event_key) ? "wait" : "pointer",
                                         padding: 0,
                                         lineHeight: 1,
                                         fontSize: "13px",
                                         fontWeight: 700,
-                                        opacity: 0.75,
+                                        opacity: busyRuleKeys.has(rule.event_key) ? 0.35 : 0.75,
                                       }}
                                     >
                                       ×
@@ -437,18 +472,19 @@ export function NotificationSettings() {
                                   {canManage && (
                                     <button
                                       type="button"
+                                      disabled={busyRuleKeys.has(rule.event_key)}
                                       onClick={() => void handleRemoveUserQuick(rule, uid)}
                                       title="Remove user from this rule"
                                       style={{
                                         border: "none",
                                         background: "transparent",
                                         color: "inherit",
-                                        cursor: "pointer",
+                                        cursor: busyRuleKeys.has(rule.event_key) ? "wait" : "pointer",
                                         padding: 0,
                                         lineHeight: 1,
                                         fontSize: "13px",
                                         fontWeight: 700,
-                                        opacity: 0.75,
+                                        opacity: busyRuleKeys.has(rule.event_key) ? 0.35 : 0.75,
                                       }}
                                     >
                                       ×
@@ -467,7 +503,7 @@ export function NotificationSettings() {
                           onClick={() => {
                             if (canManage) void handleToggleActiveQuick(rule);
                           }}
-                          disabled={!canManage}
+                          disabled={!canManage || busyRuleKeys.has(rule.event_key)}
                           style={{
                             border: "none",
                             background: rule.is_active ? "#10b981" : "#cbd5e1",
@@ -476,8 +512,8 @@ export function NotificationSettings() {
                             borderRadius: "12px",
                             fontSize: "11px",
                             fontWeight: 700,
-                            cursor: canManage ? "pointer" : "default",
-                            opacity: canManage ? 1 : 0.85,
+                            cursor: canManage && !busyRuleKeys.has(rule.event_key) ? "pointer" : "default",
+                            opacity: canManage && !busyRuleKeys.has(rule.event_key) ? 1 : 0.65,
                             transition: "background 0.2s ease",
                           }}
                           title={

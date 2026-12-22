@@ -157,6 +157,7 @@ async def _to_supplier_read(service: SupplierService, supplier) -> dict:
         "is_active": supplier.is_active,
         "created_at": supplier.created_at,
         "updated_at": supplier.updated_at,
+        "version": getattr(supplier, "version", 1),
         "emails": [e.email for e in supplier.emails],
         "category_ids": [link.category_id for link in supplier.category_links],
         "sub_category_ids": [link.sub_category_id for link in supplier.sub_category_links],
@@ -236,7 +237,15 @@ async def list_suppliers(
     List suppliers, with search/sort/filter/pagination.
     """
     filters_repr = ":".join(f"{k}={v}" for k, v in sorted(query.filters.exact.items()))
-    cache_key = f"suppliers:{query.page.page}:{query.page.page_size}:{query.search.normalized or ''}:{filters_repr}:{category_id}:{sub_category_id}:{product_id}"
+    ranges_repr = ":".join(
+        f"{k}={r.get('gte') if isinstance(r, dict) else r}..{r.get('lte') if isinstance(r, dict) else ''}"
+        for k, r in sorted(query.filters.ranges.items())
+    )
+    sort_repr = f"{query.sort.sort_by or ''}:{query.sort.sort_order.value if hasattr(query.sort.sort_order, 'value') else query.sort.sort_order}"
+    cache_key = (
+        f"suppliers:{query.page.page}:{query.page.page_size}:{query.search.normalized or ''}:"
+        f"{filters_repr}:{ranges_repr}:{sort_repr}:{category_id}:{sub_category_id}:{product_id}"
+    )
     cached = await cache_manager.get(cache_key)
     if cached is not None:
         return build_success_response(data=cached["data"], request_id=request.state.request_id, meta=cached["meta"])
@@ -289,6 +298,8 @@ async def import_suppliers(
     service: SupplierService = Depends(get_supplier_service),
     current_user: CurrentUser = Depends(require_permission("supplier.import")),
     audit_service: AuditService = Depends(get_audit_service),
+    db: AsyncSession = Depends(get_db_session),
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Import suppliers from an uploaded CSV/XLSX file, validating every row."""
     raw_bytes = await file.read()
@@ -302,6 +313,16 @@ async def import_suppliers(
         description=f"Imported suppliers: {summary.created} created, {summary.updated} updated, {summary.failed} failed.",
         new_values=summary.as_dict(),
     )
+    if summary.created > 0 or summary.updated > 0:
+        await _publish_supplier_event(
+            db=db,
+            dispatcher=dispatcher,
+            event_type="supplier.updated",
+            supplier_id="bulk",
+            version=None,
+            user_id=current_user.id,
+            changes={"imported_created": summary.created, "imported_updated": summary.updated},
+        )
     data = ImportSummaryRead(**summary.as_dict()).model_dump(mode="json")
     return build_success_response(data=data, request_id=request.state.request_id)
 
@@ -309,7 +330,7 @@ async def import_suppliers(
 @router.post("/upload-media", summary="Upload visit photo or video to Supabase Storage")
 async def upload_supplier_media(
     file: UploadFile = File(...),
-    _current_user: CurrentUser = Depends(require_permission("supplier.create")),
+    _current_user: CurrentUser = Depends(require_any_permission("supplier.create", "supplier.update")),
 ) -> dict:
     """
     Upload a supplier visit photo/video to Cloud Storage (bucket 'yinglima-supplier-media'),
@@ -374,7 +395,7 @@ async def update_supplier(
     """Update an existing supplier profile."""
     patch_data = payload.model_dump(exclude_unset=True)
     if "supplier.update" not in current_user.permissions:
-        if not set(patch_data.keys()).issubset({"visit_photos", "visit_videos", "visit_photo_url", "visit_video_url"}):
+        if not set(patch_data.keys()).issubset({"visit_media", "visit_photos", "visit_videos", "visit_photo_url", "visit_video_url"}):
             from app.core.exceptions import ForbiddenException
             raise ForbiddenException("This action requires the 'supplier.update' permission.")
     supplier = await service.update(supplier_id, **patch_data)
@@ -675,7 +696,7 @@ async def update_supplier_contact(
     audit_service: AuditService = Depends(get_audit_service),
 ) -> dict:
     """Update an existing contact person (document: contacts list "Action - Edit / Delete")."""
-    contact = await service.update_contact(supplier_id, contact_id, **payload.model_dump())
+    contact = await service.update_contact(supplier_id, contact_id, **payload.model_dump(exclude_unset=True))
     data = SupplierContactRead.model_validate(contact).model_dump(mode="json")
     await _record_action(
         audit_service=audit_service,

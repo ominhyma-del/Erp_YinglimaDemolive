@@ -2151,10 +2151,6 @@ export function UsersPage() {
                     <StatusBadge status={viewUser.status} isActive={viewUser.is_active} />
                   )}
                   {renderDetailField("Is Active", viewUser.is_active ? "Yes" : "No")}
-                  {renderDetailField(
-                    "Must Change Password",
-                    viewUser.must_change_password ? "Yes (Required on next login)" : "No"
-                  )}
                   {renderDetailField("Failed Login Attempts", viewUser.failed_login_count ?? 0)}
                   {renderDetailField(
                     "Last Login",

@@ -227,6 +227,7 @@ async def run_import(
     row_validator: Callable[[dict[str, str], int], dict[str, Any]],
     row_creator: Callable[[dict[str, Any]], Any],
     dedupe_keys: tuple[str, ...] | None = None,
+    session: Any = None,
 ) -> ImportSummary:
     """
     Validate and create every row, collecting a summary instead of failing the whole batch.
@@ -288,7 +289,13 @@ async def run_import(
                         continue
                     seen_keys.add(key_values)
 
-            res = await row_creator(field_values)
+            from sqlalchemy.ext.asyncio import AsyncSession
+
+            if isinstance(session, AsyncSession):
+                async with session.begin_nested():
+                    res = await row_creator(field_values)
+            else:
+                res = await row_creator(field_values)
             if isinstance(res, tuple) and len(res) == 2 and res[0] == "updated":
                 summary.updated += 1
             elif isinstance(res, tuple) and len(res) == 2 and res[0] == "unchanged":

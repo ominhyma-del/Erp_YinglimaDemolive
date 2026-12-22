@@ -9,7 +9,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.buyers.models import BuyerCurrentStatus, BuyerGrade, BuyerPotential, BuyerType
-from app.buyers.validators import validate_phone_number
+from app.buyers.validators import validate_email_format, validate_phone_number
+from app.core.exceptions import BadRequestException
 
 # ---------------------------------------------------------------------------
 # Shared field validators (reused across create/update schemas)
@@ -20,9 +21,61 @@ def _phone_validator(field_label: str):
     """Build a Pydantic field_validator closure for a named phone field."""
 
     def _validate(cls, value: str | None) -> str | None:
-        return validate_phone_number(value, field_label=field_label)
+        try:
+            return validate_phone_number(value, field_label=field_label)
+        except BadRequestException as exc:
+            raise ValueError(exc.message) from exc
 
     return _validate
+
+
+def _validate_contact_email_list(value: Any) -> str | None:
+    """Validate single or comma-separated email addresses on a contact row (max 255 chars)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Email must be a string.")
+    raw = value.strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        return None
+    validated: list[str] = []
+    for p in parts:
+        try:
+            validated.append(validate_email_format(p))
+        except BadRequestException as exc:
+            raise ValueError(exc.message) from exc
+    joined = ", ".join(validated)
+    if len(joined) > 255:
+        raise ValueError("Contact email list exceeds maximum length of 255 characters.")
+    return joined
+
+
+def _validate_buyer_emails(value: list[str] | None) -> list[str] | None:
+    """Validate each email in BuyerCreate/BuyerUpdate emails list (format + max 255 chars)."""
+    if value is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        em = raw.strip()
+        if not em:
+            continue
+        if len(em) > 255:
+            raise ValueError(f"Email '{em[:30]}...' exceeds maximum length of 255 characters.")
+        try:
+            em = validate_email_format(em)
+        except BadRequestException as exc:
+            raise ValueError(exc.message) from exc
+        key = em.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(em)
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -39,15 +92,13 @@ class BuyerContactCreate(BaseModel):
     country_id: uuid.UUID | None = None
     calling_number: str | None = Field(default=None, max_length=20)
     whatsapp_number: str | None = Field(default=None, max_length=20)
-    email: EmailStr | None = None
+    email: str | None = Field(default=None, max_length=255)
     is_primary: bool | None = None
 
     @field_validator("email", mode="before")
     @classmethod
     def _validate_optional_email(cls, v: Any) -> Any:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return None
-        return v.strip()
+        return _validate_contact_email_list(v)
 
     _validate_calling = field_validator("calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("whatsapp_number")(_phone_validator("WhatsApp number"))
@@ -62,15 +113,13 @@ class BuyerContactUpdate(BaseModel):
     country_id: uuid.UUID | None = None
     calling_number: str | None = Field(default=None, max_length=20)
     whatsapp_number: str | None = Field(default=None, max_length=20)
-    email: EmailStr | None = None
+    email: str | None = Field(default=None, max_length=255)
     is_primary: bool | None = None
 
     @field_validator("email", mode="before")
     @classmethod
     def _validate_optional_email(cls, v: Any) -> Any:
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return None
-        return v.strip()
+        return _validate_contact_email_list(v)
 
     _validate_calling = field_validator("calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("whatsapp_number")(_phone_validator("WhatsApp number"))
@@ -134,6 +183,7 @@ class BuyerCreate(BaseModel):
 
     _validate_calling = field_validator("contact_calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("contact_whatsapp_number")(_phone_validator("WhatsApp number"))
+    _validate_emails = field_validator("emails")(_validate_buyer_emails)
 
     @field_validator("buyer_type", "current_status", "potential", "buyer_grade", mode="before")
     @classmethod
@@ -190,6 +240,7 @@ class BuyerUpdate(BaseModel):
 
     _validate_calling = field_validator("contact_calling_number")(_phone_validator("Calling number"))
     _validate_whatsapp = field_validator("contact_whatsapp_number")(_phone_validator("WhatsApp number"))
+    _validate_emails = field_validator("emails")(_validate_buyer_emails)
 
     @field_validator("buyer_type", "current_status", "potential", "buyer_grade", mode="before")
     @classmethod

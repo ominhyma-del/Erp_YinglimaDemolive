@@ -707,9 +707,9 @@ async def get_grid(
                     "updated_at": None,
                 }
             cell_data["display_value"] = display_value
+            is_auto_filled = auto_approval_date is not None and cell_data.get("value") in (None, "")
             if cell_data.get("value") in (None, "") and display_value is not None:
                 cell_data["value"] = display_value
-            is_auto_filled = auto_approval_date is not None and cell_data.get("value") in (None, "")
             if is_auto_filled:
                 cell_data["value"] = auto_approval_date
             if column.id == approval_date_column_id:

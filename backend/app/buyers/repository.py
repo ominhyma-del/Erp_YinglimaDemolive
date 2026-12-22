@@ -44,7 +44,7 @@ class BuyerRepository(BaseRepository[Buyer]):
         "currently_buying_from",
         "overall_remarks",
     )
-    sortable_fields = ("company_name", "created_at", "updated_at", "buyer_grade", "current_status")
+    sortable_fields = ("company_name", "created_at", "updated_at", "buyer_grade", "current_status", "potential")
     filterable_fields = (
         "country_id",
         "state_id",
@@ -151,6 +151,7 @@ class BuyerRepository(BaseRepository[Buyer]):
         conditions.append(
             exists().where(
                 BuyerContact.buyer_id == Buyer.id,
+                BuyerContact.deleted_at.is_(None),
                 or_(*contact_conds),
             )
         )
@@ -199,75 +200,49 @@ class BuyerRepository(BaseRepository[Buyer]):
         clean_call = re.sub(r"\D", "", calling_number) if calling_number else ""
         clean_wa = re.sub(r"\D", "", whatsapp_number) if whatsapp_number else ""
 
-        # When no phone number is provided at all, find_duplicate returns None unconditionally.
-        if not clean_call and not clean_wa:
+        has_call = bool(clean_call and len(clean_call) >= 6)
+        has_wa = bool(clean_wa and len(clean_wa) >= 6)
+        if not has_call and not has_wa:
             return None
 
-        clean_name = company_name.strip()
-        if clean_name:
-            phone_conds = []
-            if clean_call and len(clean_call) >= 6:
-                phone_conds.append(
-                    or_(
-                        Buyer.contact_calling_number == calling_number,
-                        Buyer.contact_whatsapp_number == calling_number,
-                        func.regexp_replace(func.coalesce(Buyer.contact_calling_number, ""), r"\D", "", "g") == clean_call,
-                        func.regexp_replace(func.coalesce(Buyer.contact_whatsapp_number, ""), r"\D", "", "g") == clean_call,
-                    )
-                )
-            if clean_wa and len(clean_wa) >= 6:
-                phone_conds.append(
-                    or_(
-                        Buyer.contact_whatsapp_number == whatsapp_number,
-                        Buyer.contact_calling_number == whatsapp_number,
-                        func.regexp_replace(func.coalesce(Buyer.contact_whatsapp_number, ""), r"\D", "", "g") == clean_wa,
-                        func.regexp_replace(func.coalesce(Buyer.contact_calling_number, ""), r"\D", "", "g") == clean_wa,
-                    )
-                )
-            if phone_conds:
-                stmt = select(Buyer).where(
-                    func.lower(func.trim(Buyer.company_name)) == clean_name.lower(),
-                    or_(*phone_conds),
-                )
-                if exclude_id is not None:
-                    stmt = stmt.where(Buyer.id != exclude_id)
-                result = await self.session.execute(stmt)
-                b = result.scalars().first()
-                if b is not None:
-                    return b, f"Buyer '{clean_name}' already exists with matching phone number"
+        # Single combined query covering both Calling & WhatsApp collisions (eliminates 3 separate full scans)
+        target_digits: set[str] = set()
+        target_raws: set[str] = set()
+        if has_call:
+            target_digits.add(clean_call)
+            if calling_number:
+                target_raws.add(calling_number)
+        if has_wa:
+            target_digits.add(clean_wa)
+            if whatsapp_number:
+                target_raws.add(whatsapp_number)
 
-        if clean_call and len(clean_call) >= 6:
-            stmt = select(Buyer).where(
-                or_(
-                    Buyer.contact_calling_number == calling_number,
-                    Buyer.contact_whatsapp_number == calling_number,
-                    func.regexp_replace(func.coalesce(Buyer.contact_calling_number, ""), r"\D", "", "g") == clean_call,
-                    func.regexp_replace(func.coalesce(Buyer.contact_whatsapp_number, ""), r"\D", "", "g") == clean_call,
-                )
-            )
-            if exclude_id is not None:
-                stmt = stmt.where(Buyer.id != exclude_id)
-            result = await self.session.execute(stmt)
-            b = result.scalars().first()
-            if b is not None:
+        phone_conds: list[Any] = [
+            func.regexp_replace(func.coalesce(Buyer.contact_calling_number, ""), r"\D", "", "g").in_(target_digits),
+            func.regexp_replace(func.coalesce(Buyer.contact_whatsapp_number, ""), r"\D", "", "g").in_(target_digits),
+        ]
+        if target_raws:
+            phone_conds.append(Buyer.contact_calling_number.in_(target_raws))
+            phone_conds.append(Buyer.contact_whatsapp_number.in_(target_raws))
+
+        stmt = select(Buyer).where(or_(*phone_conds))
+        if exclude_id is not None:
+            stmt = stmt.where(Buyer.id != exclude_id)
+        result = await self.session.execute(stmt)
+        matches = list(result.scalars().all())
+        if not matches:
+            return None
+
+        clean_name_lower = company_name.strip().lower()
+        for b in matches:
+            b_call_digits = re.sub(r"\D", "", b.contact_calling_number or "")
+            b_wa_digits = re.sub(r"\D", "", b.contact_whatsapp_number or "")
+            if clean_name_lower and (b.company_name or "").strip().lower() == clean_name_lower:
+                return b, f"Buyer '{company_name.strip()}' already exists with matching phone number"
+            if has_call and (clean_call == b_call_digits or clean_call == b_wa_digits):
                 return b, f"Calling number '{calling_number}' already exists in Buyer Master (used by '{b.company_name}')"
-
-        if clean_wa and len(clean_wa) >= 6:
-            stmt = select(Buyer).where(
-                or_(
-                    Buyer.contact_whatsapp_number == whatsapp_number,
-                    Buyer.contact_calling_number == whatsapp_number,
-                    func.regexp_replace(func.coalesce(Buyer.contact_whatsapp_number, ""), r"\D", "", "g") == clean_wa,
-                    func.regexp_replace(func.coalesce(Buyer.contact_calling_number, ""), r"\D", "", "g") == clean_wa,
-                )
-            )
-            if exclude_id is not None:
-                stmt = stmt.where(Buyer.id != exclude_id)
-            result = await self.session.execute(stmt)
-            b = result.scalars().first()
-            if b is not None:
+            if has_wa and (clean_wa == b_wa_digits or clean_wa == b_call_digits):
                 return b, f"WhatsApp number '{whatsapp_number}' already exists in Buyer Master (used by '{b.company_name}')"
-
         return None
 
     async def get_with_relations(self, buyer_id: uuid.UUID) -> Buyer | None:
@@ -381,6 +356,10 @@ class BuyerContactRepository(BaseRepository[BuyerContact]):
 
     async def get_primary_contact(self, buyer_id: uuid.UUID) -> BuyerContact | None:
         """Return the auto-created primary contact for a buyer, if any."""
-        stmt = self._base_select().where(BuyerContact.buyer_id == buyer_id, BuyerContact.is_primary.is_(True))
+        stmt = (
+            self._base_select()
+            .where(BuyerContact.buyer_id == buyer_id, BuyerContact.is_primary.is_(True))
+            .order_by(BuyerContact.created_at.asc())
+        )
         result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.scalars().first()

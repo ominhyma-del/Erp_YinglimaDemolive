@@ -184,12 +184,40 @@ class TrashService:
         if row is None:
             raise NotFoundException(f"{entity_type} with ID '{item_id}' not found.")
 
+        # Prevent restoring duplicate Buyer company names or duplicate active primary BuyerContacts
+        if entity_type == "Buyer" and getattr(row, "company_name", None):
+            dup_res = await self.db.execute(
+                select(model_cls.id).where(
+                    func.lower(func.trim(model_cls.company_name)) == row.company_name.strip().lower(),
+                    model_cls.deleted_at.is_(None),
+                    model_cls.id != row.id,
+                )
+            )
+            if dup_res.scalars().first() is not None:
+                from app.core.exceptions import ConflictException
+                raise ConflictException(f"Cannot restore Buyer '{row.company_name}' because an active buyer with the same name already exists.")
+        elif entity_type == "BuyerContact" and getattr(row, "is_primary", False):
+            existing_primary_res = await self.db.execute(
+                select(model_cls.id).where(
+                    model_cls.buyer_id == row.buyer_id,
+                    model_cls.is_primary.is_(True),
+                    model_cls.deleted_at.is_(None),
+                    model_cls.id != row.id,
+                )
+            )
+            if existing_primary_res.scalars().first() is not None:
+                row.is_primary = False
+
         row.deleted_at = None
         await self.db.flush()
         try:
             from app.cache.dependency import get_cache_manager
             cache = get_cache_manager()
             await cache.invalidate_dropdown()
+            if entity_type == "Supplier":
+                await cache.delete_namespace("suppliers")
+            elif entity_type == "Buyer":
+                await cache.delete_namespace("buyers")
         except Exception:
             pass
         return True

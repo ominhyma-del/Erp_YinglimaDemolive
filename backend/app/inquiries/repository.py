@@ -486,10 +486,13 @@ class QuotationRepository(BaseRepository[Quotation]):
                 InquiryItem.quantity.label("item_quantity"),
             )
             .join(InquiryItem, Quotation.inquiry_item_id == InquiryItem.id)
+            .join(Inquiry, InquiryItem.inquiry_id == Inquiry.id)
             .join(Product, InquiryItem.product_id == Product.id)
             .join(Supplier, Quotation.supplier_id == Supplier.id, isouter=True)
             .where(
                 Quotation.deleted_at.is_(None),
+                InquiryItem.deleted_at.is_(None),
+                Inquiry.deleted_at.is_(None),
                 Quotation.attachment_url.is_not(None),
             )
             .order_by(Quotation.created_at.desc())
@@ -524,13 +527,13 @@ class QuotationRepository(BaseRepository[Quotation]):
         return docs
 
     async def count_approved_for_item(self, inquiry_item_id: uuid.UUID) -> int:
-        """Count approved quotations for an inquiry item."""
+        """Count approved or PO-created quotations for an inquiry item."""
         stmt = (
             select(func.count())
             .select_from(Quotation)
             .where(
                 Quotation.inquiry_item_id == inquiry_item_id,
-                Quotation.status == QuotationStatus.APPROVED,
+                Quotation.status.in_([QuotationStatus.APPROVED, QuotationStatus.PO_CREATED]),
                 Quotation.deleted_at.is_(None),
             )
         )
@@ -538,14 +541,24 @@ class QuotationRepository(BaseRepository[Quotation]):
         return result.scalar_one()
 
     async def generate_quote_number(self) -> str:
-        """Generate next quote number sequence e.g. #QT-501."""
+        """Generate next unique quote number sequence e.g. #QT-501 (collision-safe)."""
         stmt = select(func.count()).select_from(Quotation)
         result = await self.session.execute(stmt)
-        count = result.scalar_one()
-        return f"#QT-{500 + count + 1}"
+        seq = 500 + int(result.scalar_one()) + 1
+        for _ in range(50):
+            candidate = f"#QT-{seq}"
+            exists = (
+                await self.session.execute(
+                    select(Quotation.id).where(Quotation.quote_number == candidate).limit(1)
+                )
+            ).scalar_one_or_none()
+            if exists is None:
+                return candidate
+            seq += 1
+        return f"#QT-{seq}-{uuid.uuid4().hex[:4].upper()}"
 
     async def get_last_purchase_for_product(self, product_id: uuid.UUID) -> dict | None:
-        """Return the latest approved quote or recent quotation for a product."""
+        """Return the latest approved/PO-created quote or recent quotation for a product (excluding deleted items/inquiries)."""
         stmt = (
             select(
                 Quotation,
@@ -553,10 +566,13 @@ class QuotationRepository(BaseRepository[Quotation]):
                 InquiryItem.quantity.label("item_quantity"),
             )
             .join(InquiryItem, Quotation.inquiry_item_id == InquiryItem.id)
+            .join(Inquiry, InquiryItem.inquiry_id == Inquiry.id)
             .join(Supplier, Quotation.supplier_id == Supplier.id, isouter=True)
             .where(
                 InquiryItem.product_id == product_id,
-                Quotation.status == QuotationStatus.APPROVED,
+                InquiryItem.deleted_at.is_(None),
+                Inquiry.deleted_at.is_(None),
+                Quotation.status.in_([QuotationStatus.APPROVED, QuotationStatus.PO_CREATED]),
                 Quotation.deleted_at.is_(None),
             )
             .order_by(Quotation.created_at.desc())
@@ -572,9 +588,12 @@ class QuotationRepository(BaseRepository[Quotation]):
                     InquiryItem.quantity.label("item_quantity"),
                 )
                 .join(InquiryItem, Quotation.inquiry_item_id == InquiryItem.id)
+                .join(Inquiry, InquiryItem.inquiry_id == Inquiry.id)
                 .join(Supplier, Quotation.supplier_id == Supplier.id, isouter=True)
                 .where(
                     InquiryItem.product_id == product_id,
+                    InquiryItem.deleted_at.is_(None),
+                    Inquiry.deleted_at.is_(None),
                     Quotation.deleted_at.is_(None),
                 )
                 .order_by(Quotation.created_at.desc())

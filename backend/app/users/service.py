@@ -432,7 +432,7 @@ class UserService:
         self,
         user_id: uuid.UUID,
         custom_password: str | None = None,
-        must_change_password: bool = True,
+        must_change_password: bool = False,  # ignored: forced password change was removed
         reset_by: uuid.UUID | None = None,
     ) -> str:
         """Set a custom password or generate a new temporary password for a user, revoking active sessions."""

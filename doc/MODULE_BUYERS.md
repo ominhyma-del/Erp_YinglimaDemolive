@@ -3,7 +3,7 @@
 **System:** Yinglima_ERP  
 **Module:** Customer & Overseas Buyer Management (`/buyers`)  
 **Status:** Active / Production Ready  
-**Last Updated:** 2026-10-15  
+**Last Updated:** 2026-12-18  
 
 ---
 
@@ -168,4 +168,24 @@ The buyer list search bar (`placeholder="Search company, country, contact, city,
 2. **2-Line Wrapping (`maxLines={2}`) & Single-Item Popover:** Both Categories (`maxWidth="215px"`) and Sub-Categories (`maxWidth="200px"`) wrap up to 2 lines (`-webkit-line-clamp: 2`) and enable `showSinglePopover={true}` so extra-long single items still open the styled hover/click popover.
 3. **Bold Hierarchy Arrow (`↳`):** Styled at `fontSize: "13px"`, `fontWeight: 800`, `color: "#475569"` with top alignment (`alignItems: "flex-start"`) for multi-line clarity.
 4. **Compact `SR. NO.` Header Without Truncation (`colIdx === 1`):** Sized `SR. NO.` header, body, and skeleton cells to `{ width: "72px", minWidth: "70px", maxWidth: "78px", padding: "8px 4px" }` with `whiteSpace: "normal"` and `lineHeight: 1.15` so `SR.` / `NO.` wraps cleanly on two compact lines alongside the sort badge (`▲`/`▼`) and freeze pin (`📌`) without wasting horizontal space or truncating to `S...`.
+
+---
+
+## 11. Performance, Validation, OCC, RBAC & Import Hardening (2026-12-18)
+
+1. **Mount & List Load Performance (`buyers/service.py`, `Buyers.tsx`):**
+   - Eliminated the eager 1,000-row `/buyers?page_size=1000` mount fetch and replaced it with a lightweight debounced server endpoint `GET /api/v1/buyers/check-duplicate` (returning real-time 3-way duplicate warnings, `company_in_trash`, and up to 8 reference-only company suggestions only while the Create/Edit modal is open).
+   - Lazy-loaded `/masters/states` (only on Edit/Detail open) and `/masters/buyer-types` (only on Filter panel or Form open), removed the duplicate `useLiveModule` full reload, eliminated the redundant `GET /buyers/{id}/contacts` fetch on Edit/contact refresh, added `noload(Buyer.emails), noload(Buyer.contacts)` to `BuyerService.list_paginated`, consolidated 3 separate `regexp_replace` queries in `find_duplicate()` into a single combined query, and used O(1) lookup maps (`countryNameMap`, `stateNameMap`, `categoryNameMap`, `subCategoryNameMap`).
+   - Forwarded server-side `sort_by` / `sort_order` (`company_name`, `current_status`, `potential`, `buyer_grade`, `created_at`) to `GET /buyers`.
+2. **Business Rules, RBAC, Multi-Email Contacts & OCC (`buyers/*`, `trash/service.py`, `Buyers.tsx`):**
+   - **1-Way `Existing` Status Lock:** Blocked clearing `Existing` back to `None`/`SELECT` on both backend (`_validate_status_transition`, `update_current_status`) and frontend (locked dropdowns in Profile edit form and inline table rows).
+   - **Inline Potential `No -> Yes` Auto-Clear:** Changing `potential` away from `"no"` via `PATCH /buyers/{id}/potential` or `PATCH /buyers/{id}` automatically clears `potential_reason = None` (preventing 400 errors).
+   - **Field-Level RBAC on Full Edit:** `PATCH /buyers/{id}` enforces `buyer.currentstatus`, `buyer.potential`, and `buyer.clientgrade` whenever the submitted value differs from the stored value; `Buyers.tsx` omits restricted fields on Edit when the user lacks those permissions.
+   - **Multi-Email Contacts & Primary Contact Safety:** `BuyerContactCreate`/`BuyerContactUpdate` accept single or comma-separated valid emails (splitting them into distinct `buyer_emails` rows on primary sync); `BuyerCreate`/`BuyerUpdate` validate and deduplicate `emails`; `update_contact` supports explicit `None` clearing (`exclude_unset=True`), blocks direct demotion of the primary contact, and runs 3-way phone duplicate checks; `update` clears `is_primary=False` before soft-deleting a cleared primary contact; `get_primary_contact()` uses `.scalars().first()` and Trash restore prevents duplicate company names or duplicate primary contacts.
+   - **OCC Version Sync:** `openEdit`, `refreshBuyerProfileAfterContactChange`, and `handleInlineUpdate` track and refresh `version` from server responses so editing the Profile tab immediately after saving a Contact or inline field never triggers a false `409 Conflict`.
+3. **Import, Filter & UI Fixes (`buyers/service.py`, `validators.py`, `routes.py`, `ImportWizard.tsx`, `Buyers.tsx`):**
+   - **Buyer Type Filter Fix:** Filter dropdown maps `value: bt.name.toLowerCase()` locally instead of UUID lookup, eliminating HTTP 422 on Buyer Type filter selection.
+   - **Bulk Import Hardening:** Added per-row PostgreSQL `SAVEPOINT`s (`session.begin_nested()`), O(1) master/Trash maps, fast direct inserts, 20 MB / 10,000-row limits (matching `.csv`/`.xlsx` UI notes), `'+` phone unescaping for export→re-import, DB length & strict enum validation, strict Country→State hierarchy, and fixed `ImportWizard.tsx` `total_rows` double-counting + `["company_name"]` client-side pre-chunking deduplication.
+   - **Form & Table Hygiene:** Fixed nested `<label>` DOM warning on WhatsApp `"Same as calling"`, added `"Dr."` to Title dropdowns, preserved space-less `+Code` phones in `extractSubscriberNumber` (aligned 6-digit min with backend), guarded `openEdit`/`handleOpenDetail` against out-of-order responses, validated external website URLs in Detail Drawer, scoped `buyerListCache` per user & unfiltered Page 1 (never suppressing fetch errors), and switched bulk actions to `Promise.allSettled`.
+
 

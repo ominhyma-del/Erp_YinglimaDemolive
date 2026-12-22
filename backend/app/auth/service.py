@@ -163,7 +163,7 @@ class AuthService:
             user.locked_until = None
             user.failed_login_count = 0
             if user.status == UserStatus.LOCKED:
-                user.status = UserStatus.PASSWORD_CHANGE_REQUIRED if user.must_change_password else UserStatus.ACTIVE
+                user.status = UserStatus.ACTIVE
             await self.user_repository.update(user)
 
         if user.is_locked or user.status == UserStatus.LOCKED:
@@ -206,9 +206,15 @@ class AuthService:
         # Success: reset failed-attempt counter and record login.
         stored_hash = user.password_hash
         user.failed_login_count = 0
+        # Forced password change was removed (users change it from Profile when they want):
+        # clear the flag / status on any account still carrying it from before.
+        if user.must_change_password or user.status == UserStatus.PASSWORD_CHANGE_REQUIRED:
+            user.must_change_password = False
+            if user.status == UserStatus.PASSWORD_CHANGE_REQUIRED:
+                user.status = UserStatus.ACTIVE
         user.locked_until = None
         if user.status == UserStatus.LOCKED:
-            user.status = UserStatus.PASSWORD_CHANGE_REQUIRED if user.must_change_password else UserStatus.ACTIVE
+            user.status = UserStatus.ACTIVE
         user.last_login_at = datetime.now(timezone.utc)
         await self.user_repository.update(user)
 
@@ -428,8 +434,7 @@ class AuthService:
 
     async def admin_reset_password(self, user: User, new_password: str) -> None:
         """Admin-driven password reset."""
-        await self._set_password(user, new_password, require_change_on_next_login=True)
-        user.status = UserStatus.PASSWORD_CHANGE_REQUIRED
+        await self._set_password(user, new_password)
         await self.user_repository.update(user)
         await self.force_logout_user(user.id, reason="password_reset")
 
@@ -456,9 +461,11 @@ class AuthService:
             await self.password_history_repository.record(user.id, user.password_hash)
         user.password_hash = new_hash
         user.password_changed_at = datetime.now(timezone.utc)
-        user.must_change_password = require_change_on_next_login
-        if require_change_on_next_login:
-            user.status = UserStatus.PASSWORD_CHANGE_REQUIRED
+        # ``require_change_on_next_login`` is accepted for compatibility but ignored: the system never forces a
+        # password change any more.
+        user.must_change_password = False
+        if user.status == UserStatus.PASSWORD_CHANGE_REQUIRED:
+            user.status = UserStatus.ACTIVE
         await self.user_repository.update(user)
 
     async def forgot_password(self, identifier: str) -> None:
@@ -466,9 +473,46 @@ class AuthService:
         user = await self.user_repository.get_by_identifier(identifier)
         if user is None:
             return
-        user.must_change_password = True
-        user.status = UserStatus.PASSWORD_CHANGE_REQUIRED
-        await self.user_repository.update(user)
+        # The account itself is NOT changed (no forced password change).  Administrators get an in-app
+        # notification (and a mobile push when push is enabled) so they can reset the password from Users.
+        from datetime import date
+
+        from sqlalchemy import and_, or_, select
+
+        from app.notifications.models import Notification
+        from app.rbac.models import Role, RoleAssignmentStatus, UserRole
+
+        today = date.today()
+        stmt = (
+            select(UserRole.user_id)
+            .join(Role, UserRole.role_id == Role.id)
+            .join(User, UserRole.user_id == User.id)
+            .where(
+                Role.name.in_(["super_admin", "admin"]),
+                Role.deleted_at.is_(None),
+                UserRole.status == RoleAssignmentStatus.ACTIVE,
+                or_(UserRole.effective_from.is_(None), UserRole.effective_from <= today),
+                or_(UserRole.effective_to.is_(None), UserRole.effective_to >= today),
+                User.deleted_at.is_(None),
+                User.is_active.is_(True),
+                User.status == UserStatus.ACTIVE,
+            )
+            .distinct()
+        )
+        session = self.role_repository.session
+        admin_ids = [row[0] for row in (await session.execute(stmt)).all() if row[0] != user.id]
+        who = user.display_name or user.full_name or user.username or user.email or "A user"
+        for admin_id in admin_ids:
+            session.add(
+                Notification(
+                    user_id=admin_id,
+                    type="PASSWORD_RESET_REQUEST",
+                    title="Password reset requested",
+                    message=f"{who} ({user.username or user.email}) asked for a password reset. Reset it from Users.",
+                    link="/users",
+                )
+            )
+        await session.flush()
 
     # --- Access-token verification (used by get_current_user dependency) ---
     async def verify_access_token(self, token: str) -> CurrentUser:

@@ -31,9 +31,8 @@ import {
   type DropdownOption,
 } from "@/components/SearchableDropdown";
 import { EmailTagInput, PhoneGroupField, SelectField, TextAreaField, TextField, WebsiteField, VideoTagInput, autoTitleCase } from "@/components/fields";
-import { useLookup, useLookupNames } from "@/lib/lookups";
+import { useLookup, invalidateLookupCache } from "@/lib/lookups";
 import { useBodyScrollLock } from "@/lib/hooks";
-import { useLiveModule } from "@/lib/live/useLive";
 import { useConfirm } from "@/lib/confirm";
 import { handleFormEnterKeyNavigation } from "@/lib/formUtils";
 
@@ -235,6 +234,18 @@ function getMediaBadge(url: string) {
   return { icon: "🎥", label: "Video Link", bg: "#f8fafc", border: "#cbd5e1", text: "#334155" };
 }
 
+function isSafeMediaUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const clean = url.trim().toLowerCase();
+  return (
+    clean.startsWith("https://") ||
+    clean.startsWith("http://") ||
+    clean.startsWith("/uploads/") ||
+    clean.startsWith("/static/uploads/") ||
+    clean.startsWith("/api/v1/uploads/")
+  );
+}
+
 function extractSubscriberNumber(val: string | undefined | null): string {
   if (!val) return "";
   const trimmed = val.trim();
@@ -243,7 +254,11 @@ function extractSubscriberNumber(val: string | undefined | null): string {
     if (spaceIdx !== -1) {
       return trimmed.slice(spaceIdx + 1).replace(/\D/g, "");
     }
-    return ""; // Only prefix (e.g. "+86" or "+91") with no actual number!
+    // Only treat as an empty prefix when it's strictly a short country code like "+86" or "+91"
+    if (/^\+\d{1,4}$/.test(trimmed)) {
+      return "";
+    }
+    return trimmed.replace(/\D/g, "");
   }
   return trimmed.replace(/\D/g, "");
 }
@@ -464,11 +479,6 @@ export function SuppliersPage() {
   const [pageSize, setPageSize] = useState(50);
   const [reloadCounter, setReloadCounter] = useState(0);
   const [namesVersion, setNamesVersion] = useState(0);
-
-  /* Live Real-time cross-tab synchronization for Suppliers */
-  useLiveModule("suppliers", () => {
-    setReloadCounter((k) => k + 1);
-  });
 
   const [searchInput, setSearchInput] = useState("");
   const [effectiveSearch, setEffectiveSearch] = useState("");
@@ -702,10 +712,12 @@ export function SuppliersPage() {
   }, [setSearchParams]);
 
   const handleOpenDrawer = useCallback(async (supplier: Supplier) => {
+    const targetId = supplier.id;
+    activeFetchSupplierIdRef.current = targetId;
     setDrawerSupplier(supplier);
     try {
-      const { data } = await apiGet<Supplier>(`/suppliers/${supplier.id}`);
-      if (data) {
+      const { data } = await apiGet<Supplier>(`/suppliers/${targetId}`);
+      if (data && activeFetchSupplierIdRef.current === targetId) {
         setDrawerSupplier(data);
       }
     } catch (err) {
@@ -768,8 +780,8 @@ export function SuppliersPage() {
     })();
   }, [deepLinkSupplierId, setSearchParams]);
   const [modalMode, setModalMode] = useState<"quick" | "full">("full");
-  const [modalTab, setModalTab] = useState<ModalTab>("first");
   const [currentSupplierId, setCurrentSupplierId] = useState<string | null>(null);
+  const [currentSupplierVersion, setCurrentSupplierVersion] = useState<number | undefined>(undefined);
   const [form, setForm] = useState(EMPTY_SUPPLIER_FORM);
   const [formCountryId, setFormCountryId] = useState<string | null>(null);
   const [formStateId, setFormStateId] = useState<string | null>(null);
@@ -789,12 +801,10 @@ export function SuppliersPage() {
   const [isCompanyInputFocused, setIsCompanyInputFocused] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
-  const existingSuppliers = useLookup<Supplier>("/suppliers", 500);
-  const categoriesLookup = useLookup<ProductCategory>("/masters/product-categories", 500);
-  const subCategoriesLookup = useLookup<ProductSubCategory>("/masters/product-sub-categories", 500);
-  const categoryNamesFallback = useLookupNames("/masters/product-categories");
-  const subCategoryNamesFallback = useLookupNames("/masters/product-sub-categories");
-  const productsLookup = useLookup<Product>("/masters/products", 500);
+  const existingSuppliers = useLookup<Supplier>("/suppliers", 500, false, modalOpen);
+  const categoriesLookup = useLookup<ProductCategory>("/masters/product-categories", 500, false, modalOpen);
+  const subCategoriesLookup = useLookup<ProductSubCategory>("/masters/product-sub-categories", 500, false, modalOpen);
+  const productsLookup = useLookup<Product>("/masters/products", 500, false, modalOpen);
 
   async function resolveCountryPhoneCode(countryId: string | null): Promise<string> {
     if (!countryId) return "+86";
@@ -868,6 +878,7 @@ export function SuppliersPage() {
     if (!files || files.length === 0) return;
     setUploadingMedia(true);
     const uploadedUrls: string[] = [];
+    const failedNames: string[] = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -879,12 +890,16 @@ export function SuppliersPage() {
           uploadedUrls.push(res.data.url);
         }
       } catch (err) {
-        console.warn("Failed to upload media to Supabase storage:", err);
+        console.warn("Failed to upload media:", err);
+        failedNames.push(file.name);
       }
     }
 
     if (uploadedUrls.length > 0) {
       addMediaUrls(uploadedUrls);
+    }
+    if (failedNames.length > 0) {
+      setError(`Failed to upload ${failedNames.join(", ")}. Please check file type/size and permissions.`);
     }
     setUploadingMedia(false);
   };
@@ -915,16 +930,6 @@ export function SuppliersPage() {
     }
     return null;
   }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetchChinaId().then((id) => {
-      if (!cancelled && id) setDefaultChinaId(id);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [fetchChinaId]);
 
   /* Tabs & Contacts State */
   const [editTab, setEditTab] = useState<"profile" | "contacts">("profile");
@@ -993,20 +998,19 @@ export function SuppliersPage() {
     }
   };
 
-  /* --- Bounded name resolver with fast batch lookup and global memory cache --- */
+  /* --- Bounded name resolver with shared in-flight batch lookup and global memory cache --- */
   const resolver = useMemo(() => {
-    const loadedBatchEndpoints = new Set<string>();
+    const batchLoadPromises = new Map<string, Promise<Map<string, string>>>();
 
-    const fetchNamesBatch = async (
+    const loadBatchMap = (
       apiBase: string,
-      ids: string[],
       labelFn?: (d: Record<string, unknown>) => string
-    ): Promise<[string, string][]> => {
-      const results: [string, string][] = [];
+    ): Promise<Map<string, string>> => {
+      const existing = batchLoadPromises.get(apiBase);
+      if (existing) return existing;
 
-      // 1. Bulk-load the master endpoint on first encounter (1 single request for up to 250 records)
-      if (!loadedBatchEndpoints.has(apiBase)) {
-        loadedBatchEndpoints.add(apiBase);
+      const promise = (async () => {
+        const map = new Map<string, string>();
         try {
           let data: Record<string, unknown>[] | undefined;
           try {
@@ -1032,18 +1036,30 @@ export function SuppliersPage() {
               const itemId = String(item.id || "");
               const itemLabel = labelFn ? labelFn(item) : String(item.name || item.code || "");
               if (itemId && itemLabel) {
-                results.push([itemId, itemLabel]);
+                map.set(itemId, itemLabel);
               }
             }
           }
         } catch {
-          // If bulk load fails, fallback to individual resolution
+          // If bulk load fails, fallback to individual resolution below
         }
-      }
+        return map;
+      })();
 
-      // 2. Resolve any specific requested ID not present in the batch load
-      const foundMap = new Map(results);
-      const missingIds = ids.filter((id) => !foundMap.has(id));
+      batchLoadPromises.set(apiBase, promise);
+      return promise;
+    };
+
+    const fetchNamesBatch = async (
+      apiBase: string,
+      ids: string[],
+      labelFn?: (d: Record<string, unknown>) => string
+    ): Promise<[string, string][]> => {
+      const batchMap = await loadBatchMap(apiBase, labelFn);
+      const results: [string, string][] = Array.from(batchMap.entries());
+
+      // Resolve any specific requested ID not present in the batch load (e.g. inactive or beyond page 1)
+      const missingIds = ids.filter((id) => !batchMap.has(id));
 
       if (missingIds.length > 0) {
         const individual = await Promise.all(
@@ -1057,7 +1073,10 @@ export function SuppliersPage() {
           })
         );
         for (const [id, label] of individual) {
-          if (label) results.push([id, label]);
+          if (label) {
+            batchMap.set(id, label);
+            results.push([id, label]);
+          }
         }
       }
 
@@ -1071,7 +1090,7 @@ export function SuppliersPage() {
       categories: (ids) => fetchNamesBatch("/masters/product-categories", ids),
       subCategories: (ids) => fetchNamesBatch("/masters/product-sub-categories", ids),
       products: (ids) =>
-        fetchNamesBatch("/masters/products", ids, (d) => d.product_name as string),
+        fetchNamesBatch("/masters/products", ids, (d) => (d.product_name_tally || d.product_name || d.name || "") as string),
     });
   }, []);
 
@@ -1263,9 +1282,6 @@ export function SuppliersPage() {
 
         const subCatMap = new Map<string, string>();
         subCategoriesLookup.items.forEach((sc) => subCatMap.set(sc.id, sc.name));
-        subCategoryNamesFallback.items.forEach((sc) => {
-          if (!subCatMap.has(sc.id)) subCatMap.set(sc.id, sc.name);
-        });
 
         // Sort products by Category selection order -> Sub-Category selection order -> Product Code
         const sorted = [...list].sort((a, b) => {
@@ -1303,28 +1319,41 @@ export function SuppliersPage() {
         return [];
       }
     },
-    [formCategoryIds, formSubCategoryIds, categoriesLookup.items, subCategoriesLookup.items, subCategoryNamesFallback.items]
+    [formCategoryIds, formSubCategoryIds, categoriesLookup.items, subCategoriesLookup.items]
   );
 
   const [sortColIndex, setSortColIndex] = useState<number | null>(null);
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
 
-  const handleHeaderSort = useCallback((colIdx: number) => {
-    setSortColIndex((prevCol) => {
-      if (prevCol === colIdx) {
+  const SERVER_SORT_BY_COL: Record<number, string> = useMemo(
+    () => ({
+      1: "created_at",
+      2: "company_name",
+      6: "supplier_type",
+      7: "current_status",
+      8: "supplier_grade",
+      9: "potential",
+    }),
+    []
+  );
+
+  const handleHeaderSort = useCallback(
+    (colIdx: number) => {
+      if (sortColIndex === colIdx) {
         if (sortDirection === "asc") {
           setSortDirection("desc");
-          return colIdx;
         } else {
+          setSortColIndex(null);
           setSortDirection("asc");
-          return null;
         }
       } else {
+        setSortColIndex(colIdx);
         setSortDirection("asc");
-        return colIdx;
       }
-    });
-  }, [sortDirection]);
+      setCurrentPage(1);
+    },
+    [sortColIndex, sortDirection]
+  );
 
   const sortedRows = useMemo(() => {
     if (sortColIndex === null) return rows;
@@ -1402,14 +1431,56 @@ export function SuppliersPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchInput, pageSize]);
 
+  /* --- Clear bulk selection when changing page, tab, search, or filters --- */
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [
+    statusTab,
+    currentPage,
+    pageSize,
+    effectiveSearch,
+    countryFilter,
+    stateFilter,
+    cityFilter,
+    supplierTypeFilter,
+    gradeFilter,
+    statusFilter,
+    potentialFilter,
+    visitedFilter,
+    categoryFilter,
+    subCategoryFilter,
+    productFilter,
+  ]);
+
+  /* --- Resolve related names cleanly whenever drawerSupplier changes --- */
+  useEffect(() => {
+    if (!drawerSupplier) return;
+    let cancelled = false;
+    void Promise.all([
+      resolver.resolve("countries", [drawerSupplier.country_id]),
+      resolver.resolve("states", [drawerSupplier.state_id]),
+      resolver.resolve("cities", [drawerSupplier.city_id]),
+      resolver.resolve("categories", drawerSupplier.category_ids || []),
+      resolver.resolve("subCategories", drawerSupplier.sub_category_ids || []),
+      resolver.resolve("products", drawerSupplier.product_ids || []),
+    ]).then(() => {
+      if (!cancelled) setNamesVersion((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerSupplier, resolver]);
+
   /* --- List load --- */
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const serverSortBy = sortColIndex !== null ? SERVER_SORT_BY_COL[sortColIndex] || "" : "";
       const params = {
         page: currentPage,
         page_size: pageSize,
-        sort_order: "asc",
+        ...(serverSortBy ? { sort_by: serverSortBy } : {}),
+        sort_order: serverSortBy ? sortDirection : "asc",
         search: effectiveSearch,
         is_active: statusTab === "active" ? "true" : "false",
         country_id: countryFilter || "",
@@ -1425,7 +1496,22 @@ export function SuppliersPage() {
         product_id: productFilter || "",
       };
       const queryKey = toQueryString(params);
-      const isDefaultActiveQuery = statusTab === "active" && !effectiveSearch && !categoryFilter && !subCategoryFilter && !productFilter && !countryFilter && !stateFilter && !cityFilter && !supplierTypeFilter && !gradeFilter && !statusFilter && !potentialFilter && !visitedFilter && currentPage === 1;
+      const isDefaultActiveQuery =
+        statusTab === "active" &&
+        !effectiveSearch &&
+        !categoryFilter &&
+        !subCategoryFilter &&
+        !productFilter &&
+        !countryFilter &&
+        !stateFilter &&
+        !cityFilter &&
+        !supplierTypeFilter &&
+        !gradeFilter &&
+        !statusFilter &&
+        !potentialFilter &&
+        !visitedFilter &&
+        !serverSortBy &&
+        currentPage === 1;
       const cached = supplierListCache.get(queryKey) || (isDefaultActiveQuery ? supplierListCache.get("default") : null);
       if (!cached && rows.length === 0) {
         setLoading(true);
@@ -1484,6 +1570,9 @@ export function SuppliersPage() {
     categoryFilter,
     subCategoryFilter,
     productFilter,
+    sortColIndex,
+    sortDirection,
+    SERVER_SORT_BY_COL,
     reloadCounter,
     resolver,
   ]);
@@ -1522,8 +1611,9 @@ export function SuppliersPage() {
   useLiveList<Supplier>({
     moduleName: "suppliers",
     setRecords: setRows,
-    shouldSkip: () => hasActiveSupplierFilterOrSearch || currentPage !== 1,
+    shouldSkip: () => statusTab !== "active" || hasActiveSupplierFilterOrSearch || currentPage !== 1,
     onApplied: (result) => {
+      supplierListCache.clear();
       if (result.action === "created" || result.action === "deleted") {
         setPagination((prev) =>
           prev
@@ -1599,14 +1689,14 @@ export function SuppliersPage() {
       const fromResolver = resolver.get(tableKey, id);
       if (fromResolver) return fromResolver;
       if (tableKey === "categories") {
-        const fb = categoryNamesFallback.items.find((c) => c.id === id)?.name || categoriesLookup.items.find((c) => c.id === id)?.name;
+        const fb = categoriesLookup.items.find((c) => c.id === id)?.name;
         if (fb) {
           resolver.set(tableKey, id, fb);
           return fb;
         }
       }
       if (tableKey === "subCategories") {
-        const fb = subCategoryNamesFallback.items.find((sc) => sc.id === id)?.name || subCategoriesLookup.items.find((sc) => sc.id === id)?.name;
+        const fb = subCategoriesLookup.items.find((sc) => sc.id === id)?.name;
         if (fb) {
           resolver.set(tableKey, id, fb);
           return fb;
@@ -1621,11 +1711,6 @@ export function SuppliersPage() {
       }
       return null;
     });
-
-    const hasUnresolved = resolvedNames.some((n) => !n);
-    if (hasUnresolved) {
-      void resolver.resolve(tableKey, ids).then(() => setNamesVersion((n) => n + 1));
-    }
 
     const cleanNames = resolvedNames.map((n, idx) => n || ids[idx]).filter(Boolean);
 
@@ -1646,8 +1731,8 @@ export function SuppliersPage() {
   /* --- Modal --- */
   async function openModal(supplier: Supplier | null, mode: "quick" | "full" = "full") {
     setCurrentSupplierId(supplier ? supplier.id : null);
+    setCurrentSupplierVersion(supplier?.version);
     setModalMode(mode);
-    setModalTab("first");
     setEditTab("profile");
     setError(null);
     setAlertPopup(null);
@@ -1743,6 +1828,7 @@ export function SuppliersPage() {
   function closeModal() {
     setModalOpen(false);
     setCurrentSupplierId(null);
+    setCurrentSupplierVersion(undefined);
     setError(null);
     setAlertPopup(null);
     setValidationErrors({});
@@ -1776,7 +1862,7 @@ export function SuppliersPage() {
       contact_designation: form.contact_designation.trim() || null,
       contact_calling_number: normalizePhoneValue(form.contact_calling_number),
       contact_whatsapp_number: normalizePhoneValue(form.contact_whatsapp_number),
-      contact_wechat_number: normalizePhoneValue(form.contact_wechat_number),
+      contact_wechat_number: form.contact_wechat_number.trim() || null,
       emails,
       tax_id_number: form.tax_id_number.trim() || null,
       address: form.address.trim() || null,
@@ -1976,7 +2062,7 @@ export function SuppliersPage() {
       const existingSupplier = rows.find((s) => s.id === currentSupplierId);
       const payload = {
         ...basePayload,
-        version: existingSupplier?.version,
+        version: currentSupplierVersion ?? existingSupplier?.version,
         state_id: stateId || formStateId,
         city_id: cityId || formCityId,
         category_ids: categoryIds,
@@ -1986,7 +2072,10 @@ export function SuppliersPage() {
         ? await apiPatch<Supplier>(`/suppliers/${currentSupplierId}`, payload)
         : await apiPost<Supplier>("/suppliers", payload);
       setCurrentSupplierId(supplier.id);
+      setCurrentSupplierVersion(supplier.version);
       setContacts(supplier.contacts || []);
+      supplierListCache.clear();
+      invalidateLookupCache("/suppliers");
       if (currentSupplierId && supplier) {
         setRows((prev) => prev.map((row) => (row.id === supplier.id ? supplier : row)));
       } else if (supplier) {
@@ -2012,8 +2101,6 @@ export function SuppliersPage() {
       } else if (nextAction === "continue") {
         setModalMode("full");
         setEditTab("profile");
-      } else if (nextAction) {
-        setModalTab(nextAction);
       }
       return true;
     } catch (err: any) {
@@ -2057,15 +2144,7 @@ export function SuppliersPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (modalMode === "quick") {
-      await saveSupplierData("exit");
-    } else {
-      if (modalTab === "first") {
-        await saveSupplierData("second");
-      } else if (modalTab === "second") {
-        await saveSupplierData("contacts");
-      }
-    }
+    await saveSupplierData("exit");
   }
 
   async function handleSaveAndContinue(e: React.MouseEvent) {
@@ -2086,6 +2165,8 @@ export function SuppliersPage() {
       ]);
       if (supplierRes.data) {
         const fullSupplier = supplierRes.data;
+        setCurrentSupplierVersion(fullSupplier.version);
+        supplierListCache.clear();
         setForm((prev) => ({
           ...prev,
           contact_salutation: fullSupplier.contact_salutation || "",
@@ -2248,6 +2329,8 @@ export function SuppliersPage() {
     await guardRowAction(`delete:${id}`, async () => {
       try {
         await apiDelete(`/suppliers/${id}`);
+        supplierListCache.clear();
+        invalidateLookupCache("/suppliers");
         setRows((prev) => prev.filter((r) => r.id !== id));
         setPagination((prev) => (prev ? { ...prev, total_records: Math.max(0, (prev.total_records || 1) - 1) } : prev));
       } catch (err) {
@@ -2265,13 +2348,23 @@ export function SuppliersPage() {
       variant: "danger",
     });
     if (!confirmed) return;
+    const idsToDelete = [...selectedIds];
     await guardRowAction("bulk-delete", async () => {
-      try {
-        await Promise.all(selectedIds.map((id) => apiDelete(`/suppliers/${id}`)));
-        setRows((prev) => prev.filter((r) => !selectedIds.includes(r.id)));
-        setSelectedIds([]);
-      } catch (err) {
-        setError(err);
+      const results = await Promise.allSettled(idsToDelete.map((id) => apiDelete(`/suppliers/${id}`)));
+      const failedReasons = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+      const succeededCount = results.length - failedReasons.length;
+      supplierListCache.clear();
+      invalidateLookupCache("/suppliers");
+      setSelectedIds([]);
+      reload();
+      if (failedReasons.length > 0) {
+        setError(
+          succeededCount > 0
+            ? `Deleted ${succeededCount} supplier(s); ${failedReasons.length} could not be deleted: ${failedReasons[0]}`
+            : failedReasons[0]
+        );
       }
     });
   }
@@ -2286,23 +2379,24 @@ export function SuppliersPage() {
     });
     if (!confirmed) return;
     const idsToDeactivate = [...selectedIds];
-    const previousRows = [...rows];
 
-    // 1. INSTANT 0ms OPTIMISTIC CUT-OFF
     setSelectedIds([]);
     if (statusTab === "active") {
       setRows((prev) => prev.filter((s) => !idsToDeactivate.includes(s.id)));
     }
 
-    // 2. Server persistence
     await guardRowAction("bulk-deactivate", async () => {
-      try {
-        await Promise.all(idsToDeactivate.map((id) => apiPost(`/suppliers/${id}/deactivate`, {})));
-        reload();
-      } catch (err) {
-        setRows(previousRows);
-        setSelectedIds(idsToDeactivate);
-        setError(err);
+      const results = await Promise.allSettled(
+        idsToDeactivate.map((id) => apiPost(`/suppliers/${id}/deactivate`, {}))
+      );
+      const failedReasons = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+      supplierListCache.clear();
+      invalidateLookupCache("/suppliers");
+      reload();
+      if (failedReasons.length > 0) {
+        setError(`${failedReasons.length} supplier(s) failed to deactivate: ${failedReasons[0]}`);
       }
     });
   }
@@ -2317,23 +2411,24 @@ export function SuppliersPage() {
     });
     if (!confirmed) return;
     const idsToActivate = [...selectedIds];
-    const previousRows = [...rows];
 
-    // 1. INSTANT 0ms OPTIMISTIC CUT-OFF
     setSelectedIds([]);
     if (statusTab === "inactive") {
       setRows((prev) => prev.filter((s) => !idsToActivate.includes(s.id)));
     }
 
-    // 2. Server persistence
     await guardRowAction("bulk-activate", async () => {
-      try {
-        await Promise.all(idsToActivate.map((id) => apiPost(`/suppliers/${id}/activate`, {})));
-        reload();
-      } catch (err) {
-        setRows(previousRows);
-        setSelectedIds(idsToActivate);
-        setError(err);
+      const results = await Promise.allSettled(
+        idsToActivate.map((id) => apiPost(`/suppliers/${id}/activate`, {}))
+      );
+      const failedReasons = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+      supplierListCache.clear();
+      invalidateLookupCache("/suppliers");
+      reload();
+      if (failedReasons.length > 0) {
+        setError(`${failedReasons.length} supplier(s) failed to activate: ${failedReasons[0]}`);
       }
     });
   }
@@ -2345,7 +2440,14 @@ export function SuppliersPage() {
     );
     // 2. Persist to server in background
     try {
-      await apiPatch(path, updates);
+      const res = await apiPatch<Supplier>(path, updates);
+      supplierListCache.clear();
+      invalidateLookupCache("/suppliers");
+      if (res?.data) {
+        setRows((prev) =>
+          prev.map((s) => (s.id === supplierId ? { ...s, ...updates, version: res.data.version } : s))
+        );
+      }
     } catch (err) {
       setError(err);
       reload();
@@ -3107,20 +3209,22 @@ export function SuppliersPage() {
                           if (newCatIds.length === 0) {
                             setFormSubCategoryIds([]);
                             setFormProductIds([]);
-                          } else {
+                          } else if (subCategoriesLookup.loaded && subCategoriesLookup.items.length > 0) {
                             const validCategorySubIds = subCategoriesLookup.items
                               .filter((sc) => newCatIds.includes(sc.category_id))
                               .map((sc) => sc.id);
                             setFormSubCategoryIds((prevSubIds) =>
                               prevSubIds.filter((id) => validCategorySubIds.includes(id))
                             );
-                            setFormProductIds((prevProdIds) =>
-                              prevProdIds.filter((pId) => {
-                                const prod = productsLookup.items.find((p) => p.id === pId);
-                                if (!prod) return true;
-                                return newCatIds.includes(prod.category_id) && (!prod.sub_category_id || validCategorySubIds.includes(prod.sub_category_id));
-                              })
-                            );
+                            if (productsLookup.loaded && productsLookup.items.length > 0) {
+                              setFormProductIds((prevProdIds) =>
+                                prevProdIds.filter((pId) => {
+                                  const prod = productsLookup.items.find((p) => p.id === pId);
+                                  if (!prod) return true;
+                                  return newCatIds.includes(prod.category_id) && (!prod.sub_category_id || validCategorySubIds.includes(prod.sub_category_id));
+                                })
+                              );
+                            }
                           }
                         }}
                         placeholder="-- Select Categories --"
@@ -3416,44 +3520,54 @@ export function SuppliersPage() {
                       placeholder="13800000000"
                     />
 
-                    <PhoneGroupField
-                      id="field-wechat-number"
-                      defaultPrefix={formCountryPhoneCode}
-                      label={
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                          <span style={{ fontSize: "12px", fontWeight: 600, color: "#475569" }}>WeChat Number</span>
-                          <label style={{ fontSize: "11px", color: "#64748b", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px", fontWeight: 500 }}>
-                            <input
-                              type="checkbox"
-                              checked={wechatSameAsCalling}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setWechatSameAsCalling(checked);
-                                if (checked) setField("contact_wechat_number", form.contact_calling_number);
-                              }}
-                            />
-                            Same as calling
-                          </label>
+                    <div className="field">
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+                        <label htmlFor="field-wechat-number" style={{ fontSize: "12px", fontWeight: 600, color: "#475569", margin: 0 }}>
+                          WeChat Number / ID
+                        </label>
+                        <label style={{ fontSize: "11px", color: "#64748b", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px", fontWeight: 500, margin: 0 }}>
+                          <input
+                            type="checkbox"
+                            checked={wechatSameAsCalling}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setWechatSameAsCalling(checked);
+                              if (checked) setField("contact_wechat_number", form.contact_calling_number);
+                            }}
+                          />
+                          Same as calling
+                        </label>
+                      </div>
+                      <input
+                        id="field-wechat-number"
+                        type="text"
+                        maxLength={150}
+                        value={form.contact_wechat_number}
+                        placeholder="e.g. +86 13800000000 or wechat_id"
+                        onChange={(e) => {
+                          setWechatSameAsCalling(false);
+                          setField("contact_wechat_number", e.target.value);
+                          if (validationErrors["field-wechat-number"]) {
+                            setValidationErrors((prev) => ({ ...prev, "field-wechat-number": "" }));
+                          }
+                        }}
+                        style={{
+                          width: "100%",
+                          padding: "8px 12px",
+                          fontSize: "13.5px",
+                          borderRadius: "6px",
+                          border: validationErrors["field-wechat-number"] ? "1.5px solid #ef4444" : "1px solid #cbd5e1",
+                          outline: "none",
+                          height: "38px",
+                          boxSizing: "border-box",
+                        }}
+                      />
+                      {validationErrors["field-wechat-number"] && (
+                        <div style={{ fontSize: "12px", color: "#dc2626", marginTop: "4px" }}>
+                          ⚠️ {validationErrors["field-wechat-number"]}
                         </div>
-                      }
-                      value={form.contact_wechat_number}
-                      hasError={Boolean(validationErrors["field-wechat-number"])}
-                      hint={
-                        validationErrors["field-wechat-number"] ? (
-                          <span>
-                            <span>⚠️</span> {validationErrors["field-wechat-number"]}
-                          </span>
-                        ) : undefined
-                      }
-                      onChange={(val) => {
-                        setWechatSameAsCalling(false);
-                        setField("contact_wechat_number", val);
-                        if (validationErrors["field-wechat-number"]) {
-                          setValidationErrors((prev) => ({ ...prev, "field-wechat-number": "" }));
-                        }
-                      }}
-                      placeholder="13800000000"
-                    />
+                      )}
+                    </div>
 
                     <EmailTagInput
                       id="emails"
@@ -3482,7 +3596,7 @@ export function SuppliersPage() {
                         <option value="C">Grade C</option>
                       </SelectField>
                       <SelectField id="current_status" label="Current Status" value={form.current_status} onChange={(v) => setField("current_status", v)}>
-                        <option value="">Select</option>
+                        <option value="" disabled={lockNewStatus}>Select</option>
                         <option value="new" disabled={lockNewStatus}>New</option>
                         <option value="existing">Existing</option>
                       </SelectField>
@@ -3557,7 +3671,10 @@ export function SuppliersPage() {
                                 type="file"
                                 multiple
                                 accept="image/*"
-                                onChange={(e) => void handleMediaFileUpload(e.target.files)}
+                                onChange={(e) => {
+                                  void handleMediaFileUpload(e.target.files);
+                                  e.target.value = "";
+                                }}
                                 disabled={uploadingMedia}
                                 style={{ display: "none" }}
                               />
@@ -3670,26 +3787,28 @@ export function SuppliersPage() {
                       >
                         {saving ? "Saving..." : "Save & Exit"}
                       </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={saving}
-                        style={{
-                          background: "#0061f2",
-                          color: "#ffffff",
-                          padding: "10px 24px",
-                          borderRadius: "6px",
-                          fontWeight: 600,
-                          fontSize: "14px",
-                          border: "none",
-                          cursor: saving ? "not-allowed" : "pointer",
-                          opacity: saving ? 0.7 : 1,
-                          boxShadow: "0 2px 6px rgba(0, 97, 242, 0.25)",
-                        }}
-                        onClick={handleSaveAndContinue}
-                      >
-                        {saving ? "Saving..." : "Save & Continue"}
-                      </button>
+                      {canUpdate && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={saving}
+                          style={{
+                            background: "#0061f2",
+                            color: "#ffffff",
+                            padding: "10px 24px",
+                            borderRadius: "6px",
+                            fontWeight: 600,
+                            fontSize: "14px",
+                            border: "none",
+                            cursor: saving ? "not-allowed" : "pointer",
+                            opacity: saving ? 0.7 : 1,
+                            boxShadow: "0 2px 6px rgba(0, 97, 242, 0.25)",
+                          }}
+                          onClick={handleSaveAndContinue}
+                        >
+                          {saving ? "Saving..." : "Save & Continue"}
+                        </button>
+                      )}
                     </>
                   ) : (
                     <button
@@ -3729,26 +3848,28 @@ export function SuppliersPage() {
                       Manage contact persons, territory assignments, numbers, WeChat, and email addresses.
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-add-new"
-                    onClick={() => openContactForm(null)}
-                    style={{
-                      background: "#0061f2",
-                      color: "#ffffff",
-                      padding: "9px 18px",
-                      borderRadius: "6px",
-                      fontWeight: 600,
-                      fontSize: "13.5px",
-                      border: "none",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "6px",
-                    }}
-                  >
-                    + Add New
-                  </button>
+                  {canUpdate && (
+                    <button
+                      type="button"
+                      className="btn btn-add-new"
+                      onClick={() => openContactForm(null)}
+                      style={{
+                        background: "#0061f2",
+                        color: "#ffffff",
+                        padding: "9px 18px",
+                        borderRadius: "6px",
+                        fontWeight: 600,
+                        fontSize: "13.5px",
+                        border: "none",
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                      }}
+                    >
+                      + Add New
+                    </button>
+                  )}
                 </div>
 
                 {/* RIGHT SIDE DRAWER MODAL FOR ADD/EDIT CONTACT */}
@@ -3860,10 +3981,11 @@ export function SuppliersPage() {
                                 outline: "none",
                               }}
                             >
-                              <option value="">Mr</option>
+                              <option value="">—</option>
                               <option value="Mr.">Mr.</option>
                               <option value="Mrs.">Mrs.</option>
                               <option value="Ms.">Ms.</option>
+                              <option value="Dr.">Dr.</option>
                             </select>
                             <input
                               type="text"
@@ -5176,7 +5298,7 @@ export function SuppliersPage() {
                                         cursor: "pointer",
                                       }}
                                     >
-                                      <option value="">SELECT</option>
+                                      {!isExisting && <option value="">SELECT</option>}
                                       {!isExisting && <option value="new">NEW</option>}
                                       <option value="existing">EXISTING</option>
                                     </select>
@@ -5354,7 +5476,7 @@ export function SuppliersPage() {
       />
 
       {drawerSupplier && (() => {
-        const visitMediaRaw = drawerSupplier.visit_media || [];
+        const visitMediaRaw = (drawerSupplier.visit_media || []).filter((u) => isSafeMediaUrl(u));
         const photoUrls = visitMediaRaw.filter((u) => !u.startsWith("http") || u.match(/\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$/i) || u.includes("/storage/v1/object/public/"));
         const videoUrls = visitMediaRaw.filter((u) => u.startsWith("http") && !u.match(/\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$/i) && !u.includes("/storage/v1/object/public/"));
 
@@ -5565,10 +5687,12 @@ export function SuppliersPage() {
                           label: "Factory Photos / Media Attachments",
                           value: (
                             <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
-                              {photoUrls.map((pUrl, pIdx) => (
+                              {photoUrls.map((pUrl, pIdx) => {
+                                const resolvedPhotoUrl = resolveImageUrl(pUrl);
+                                return (
                                 <a
                                   key={pIdx}
-                                  href={pUrl}
+                                  href={resolvedPhotoUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   style={{
@@ -5580,9 +5704,10 @@ export function SuppliersPage() {
                                     border: "1px solid #cbd5e1",
                                   }}
                                 >
-                                  <img src={pUrl} alt={`Visit attachment ${pIdx + 1}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                                  <img src={resolvedPhotoUrl} alt={`Visit attachment ${pIdx + 1}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
                                 </a>
-                              ))}
+                                );
+                              })}
                             </div>
                           ),
                           fullWidth: true,

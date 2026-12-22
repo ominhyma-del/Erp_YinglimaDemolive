@@ -90,7 +90,11 @@ function cleanNotificationTitle(text: string): string {
 }
 
 function NotificationBell() {
+  const { hasPermission } = useAuth();
+  const canViewNotificationSettings = hasPermission("notification_settings.view");
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [loading, setLoading] = useState(false);
@@ -135,6 +139,20 @@ function NotificationBell() {
       void pollUnreadCount();
     }
   }, [open, loadNotifications, pollUnreadCount]);
+
+  // Real-time WebSocket refresh whenever a new notification is delivered to this user
+  useEffect(() => {
+    const unsub = liveClient.onEvent((event) => {
+      if (event.event_type !== "notification.created") return;
+      void pollUnreadCount();
+      if (openRef.current) {
+        void loadNotifications();
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [pollUnreadCount, loadNotifications]);
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -388,30 +406,32 @@ function NotificationBell() {
           </div>
 
           {/* Footer */}
-          <div
-            style={{
-              padding: "10px 16px",
-              background: "#f8fafc",
-              borderTop: "1px solid #e2e8f0",
-              textAlign: "center",
-            }}
-          >
-            <Link
-              to="/notification-settings"
-              onClick={() => setOpen(false)}
+          {canViewNotificationSettings && (
+            <div
               style={{
-                fontSize: "12px",
-                color: "#2563eb",
-                fontWeight: 600,
-                textDecoration: "none",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
+                padding: "10px 16px",
+                background: "#f8fafc",
+                borderTop: "1px solid #e2e8f0",
+                textAlign: "center",
               }}
             >
-              ⚙️ Configure Notification Rules & Alerts
-            </Link>
-          </div>
+              <Link
+                to="/notification-settings"
+                onClick={() => setOpen(false)}
+                style={{
+                  fontSize: "12px",
+                  color: "#2563eb",
+                  fontWeight: 600,
+                  textDecoration: "none",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                }}
+              >
+                ⚙️ Configure Notification Rules & Alerts
+              </Link>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1253,7 +1273,7 @@ export interface AppShellProps {
 }
 
 export function AppShell({ activeKey, children, pageClassName }: AppShellProps) {
-  const { profile, isSuperAdmin, hasPermission } = useAuth();
+  const { isSuperAdmin, hasPermission } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const [brandName, setBrandName] = useState(() => getCachedBrandName());
@@ -1484,7 +1504,9 @@ export function AppShell({ activeKey, children, pageClassName }: AppShellProps) 
     }
   }
 
-  const mustChangePassword = Boolean(profile?.must_change_password) && !passwordModalDismissed;
+  // Forced password change was removed: users change their password from Profile whenever they want.
+  const mustChangePassword = false as boolean;
+  void passwordModalDismissed;
 
   return (
     <div

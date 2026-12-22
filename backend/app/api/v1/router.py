@@ -16,6 +16,7 @@ from app.api.v1.internal_sessions import router as internal_sessions_router
 from app.api.v1.internal_users import router as internal_users_router
 from app.audit.routes import router as audit_router
 from app.auth.routes import router as auth_router
+from app.mobile.routes import router as mobile_router
 from app.buyers.routes import router as buyers_router
 from app.cache.routes import router as cache_router
 from app.core.responses import build_success_response
@@ -56,6 +57,7 @@ api_router = APIRouter()
 
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
+api_router.include_router(mobile_router)  # Flutter mobile app (app/mobile)
 api_router.include_router(users_router)
 api_router.include_router(rbac_router)
 

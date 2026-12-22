@@ -372,7 +372,8 @@ class WeComService:
 
     def decrypt_message(self, msg_signature: str, timestamp: str, nonce: str, post_data: str) -> dict[str, Any]:
         """Decrypt incoming XML payload from WeCom and extract message dictionary."""
-        self._validate_timestamp_and_nonce(timestamp, nonce, track_nonce=True)
+        # Validate timestamp freshness first without mutating nonce cache; only track nonce AFTER signature check
+        self._validate_timestamp_and_nonce(timestamp, nonce, track_nonce=False)
         root = _safe_parse_xml(post_data)
         encrypt_node = root.find("Encrypt")
         if encrypt_node is None or not encrypt_node.text:
@@ -381,6 +382,9 @@ class WeComService:
         encrypt_b64 = encrypt_node.text.strip()
         if not self.verify_signature(msg_signature, timestamp, nonce, encrypt_b64):
             raise ValueError("WeCom message verification failed: Invalid SHA1 signature")
+
+        # Signature verified — now record nonce to prevent replays
+        self._validate_timestamp_and_nonce(timestamp, nonce, track_nonce=True)
 
         msg_xml = self._decrypt_payload_bytes(encrypt_b64)
         inner_root = _safe_parse_xml(msg_xml)

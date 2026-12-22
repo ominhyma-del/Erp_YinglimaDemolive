@@ -584,7 +584,15 @@ Manage complete vendor team directory:
 
 - [ ] Test Strict Duplicate Company Name Blocker: Enter an existing supplier name (e.g. "Test 55"). Verify live red alert banner (⛔) appears beneath field. Click Save and verify submission is strictly blocked, focusing the input field. Verify backend rejects duplicate creates/renames with HTTP 409 Conflict.
 
-- [ ] Test 1-Way Status Lock: Change status to `Existing`, save, edit again and verify `New` cannot be chosen.
+- [ ] Test 1-Way Status Lock: Change status to `Existing`, save, edit again (and check inline table dropdown) and verify neither `New` nor `Select` (`null`) can be chosen to bypass the lock or delete protection.
+
+- [ ] Test N+1 Storm Elimination & Load Speed: Open `/suppliers` with DevTools Network tab open — verify zero individual `GET /masters/.../{id}` storms and zero eager 500-row `/suppliers` or `/masters/products` mount fetches; verify all category/sub-category/product/city names resolve cleanly via shared batch lookups.
+
+- [ ] Test No-Space `+Code` Phone, Alphanumeric WeChat & Visited Toggle: Save a supplier with Calling Number `+8613800138000`, WeChat ID `zhangwei_sales`, and `Visited Factory/Office = Yes` + `Visit Remarks`. Re-open in Edit mode: verify both phone and WeChat are preserved (not wiped), then toggle `Visited Factory/Office` to `No` and save — verify `200 OK` (no `400` error).
+
+- [ ] Test Contact Field Clearing & Salutation Dropdown: Edit an existing supplier contact and clear optional fields (`designation`, `wechat_number`, `email`) — verify `PATCH` clears them cleanly, and verify salutation dropdown displays `—` (empty) and includes `Dr.`.
+
+- [ ] Test Server-Side Sorting & Bulk Actions: Click `COMPANY NAME` header asc/desc and verify `GET /suppliers?sort_by=company_name&sort_order=...` fires; select rows on Page 1 and navigate to Page 2 to confirm `selectedIds` resets cleanly.
 
 - [ ] Verify Active vs. Inactive Tabs & Filter Parity: Confirm default `/suppliers` view displays only active suppliers (44). Confirm clicking the "Inactive Suppliers" tab displays inactive vendors (e.g. `LT1`). Verify `GET /api/v1/suppliers?status=active` returns only active vendors.
 
@@ -726,7 +734,7 @@ Manage complete vendor team directory:
 
 - **Import View:** Dedicated full-page import workflow modeled on Supplier Import via `Imp / Exp ⌵` -> `Import`.
 
-- **Upload Support:** Drag-and-drop or file selector for `.xlsx`, `.xls`, and `.csv` files (up to 5,000 rows, 8 MB).
+- **Upload Support:** Drag-and-drop or file selector for `.xlsx` and `.csv` files (up to 10,000 rows, 20 MB), with per-row PostgreSQL `SAVEPOINT` isolation and client-side pre-chunking in-file company deduplication.
 
 - **Template Download:** Instant `📥 Download Sample CSV Template` button generating sample with all 23 business fields matching `doc/buyerclient.txt`.
 
@@ -767,6 +775,16 @@ Manage complete vendor team directory:
 - [ ] Upload sample file and verify 3-way duplicate check prevents duplicate company names or phone numbers.
 
 - [ ] Master Data Imports: Download sample CSV from each master module (Brands, Categories, Sub-Categories, Buyer Types, Supplier Types, UOM, HSN, Countries, States, Cities, Currencies, Company List), upload directly, and verify all rows import with 100% success and no header/code mismatches.
+
+- [ ] **Buyer Type Filter (No 422):** Open Filter Options, select a Buyer Type (e.g., `Manufacturer`), verify HTTP 200, clean selected label display, accurate filtering, and Reset Filters restoration.
+
+- [ ] **Server-Side Sorting & Lazy Lookups:** Verify initial `/buyers` mount does not fetch `/buyers?page_size=1000`, `/masters/states`, or `/masters/buyer-types`; click `NAME OF COMPANY` header and verify `GET /buyers?...sort_by=company_name&sort_order=asc/desc` executes server-side.
+
+- [ ] **Inline Potential `No -> Yes` Auto-Clear:** Create or edit a buyer with `Potential = No` and a `Potential Reason`, then switch the inline table Potential dropdown to `YES` and verify HTTP 200 (auto-clears `potential_reason` with no 400 error).
+
+- [ ] **Multi-Email Contact & OCC Version Sync:** In Edit Buyer -> Contacts tab, save a contact with multiple comma-separated emails (`a@example.com`, `b@example.com`) and verify HTTP 201; immediately switch back to Profile tab and save a Profile edit without reopening to verify HTTP 200 (zero 409 OCC version conflict).
+
+- [ ] **Existing Status 1-Way Lock & Form Hygiene:** Verify an `Existing` buyer's status dropdown cannot be reverted to `New` or `SELECT` (both inline and in Edit modal), verify `Dr.` is selectable in Title dropdowns, and verify zero React nested `<label>` console warnings when opening Add/Edit Buyer.
 
 
 
@@ -2402,6 +2420,12 @@ Manage complete vendor team directory:
 
 ### Test Cases for Inquiries Module
 
+- [ ] Dispatch an **"All Suppliers"** RFQ, open the generated `/quote/{token}` link, and verify it loads without `403 Forbidden`, uses `item.uom_id`, hides internal `procurement_remarks`, and submits cleanly.
+
+- [ ] Transition an approved quotation to `po_created` (or delete a separate `PENDING` quotation) and verify the Inquiry Item remains `APPROVED` instead of reverting to `PROPOSED`.
+
+- [ ] Open the RFQ Draft & Preview drawer, type custom subject/body text, wait >15 seconds, and verify your edits are NOT wiped by background polling.
+
 - [ ] In Layer 1, click `+ Quick Add Inquiry`, select Buyer, enter Consignment `FB1`, pick Product, enter Quantity `100`, save. Verify item is created.
 
 - [ ] Drill down to Layer 2 and Layer 3, click `Dispatch Bulk RFQs`, select 2 suppliers, dispatch. Verify RFQ records are generated with public tokens, verify each supplier receives an isolated 1-on-1 email without competitor emails in `To:`, and verify distinct `InquiryMessage` entries are created per supplier.
@@ -2954,6 +2978,8 @@ Manage complete vendor team directory:
 
 - [ ] Open `/planning`, switch between branch sheet tabs, verify active sheet grid renders with default Inhyma organization.
 
+- [ ] While viewing a branch sheet (e.g. `Inhyma Ahmedabad` under `Inhyma`), switch the Entity dropdown to `All Entities (Organizations & Buyers)` and back to `Inhyma` — verify the active grid rows, `+ Next GJ` button, and `Configuration` button stay loaded and never wipe to blank; also verify clicking a search match belonging to the currently active sheet keeps the grid visible.
+
 - [ ] Type an item query (e.g. `FR900` or `DKX4540`) into the top **Organization-Wide Search Bar**. Verify it live-filters the active branch sheet (`Inhyma Mumbai`) and opens the cross-branch results dropdown.
 
 - [ ] In the search dropdown, verify it displays match counts across all branches of the active organization (e.g. `Inhyma Mumbai`, `Inhyma Ahmedabad`, `Inhyma Indore`).
@@ -2972,7 +2998,13 @@ Manage complete vendor team directory:
 
 - [ ] Click `+ Add Column`, create column `Test Number` with type `NUMBER` and source `MANUAL`. Verify column appears in grid.
 
-- [ ] Edit a cell in the grid (e.g. a `MUM 48` quantity cell), change value, click off — verify `PUT .../value` completes quickly without N+1 lag, status turns Blue (`Ordered`), `Approval Date` and derived formula totals (`NO. OF PKG`, `TOTAL WEIGHT`, `TOTAL CBM`) update accurately, and value persists on reload.
+- [ ] Hide `Mum 1` on a row that has active values in both `Mum 1` and `Mum 2`, reload the page, and verify `APPROVAL DATE` displays `Mum 2`'s date (hidden-column override works on initial load).
+
+- [ ] Duplicate a sheet (both an Organization sheet and a Buyer sheet) and verify it has exactly 1 copy of each base column (no duplicated base columns) and preserves the Buyer link.
+
+- [ ] Edit a cell in the grid (e.g. a `MUM 48` quantity cell), change value, click off — verify `PUT .../value` completes quickly without N+1 lag, WebSocket does NOT reconnect on every edit, status turns Blue (`Ordered`), `Approval Date` and derived formula totals (`NO. OF PKG`, `TOTAL WEIGHT`, `TOTAL CBM`) update accurately, and value persists on reload.
+
+- [ ] On any sheet (`Inhyma Mumbai`, `Inhyma Ahmedabad`, Buyer sheets), attempt to type/paste alphabets or symbols (e.g. `abc`, `-5`, `12a`) into a quantity column (`MUM 48`, `GJ 14`, `Mum 1`): verify letters/symbols are blocked in the UI (and rejected with `400` by the backend API), positive integers/decimals (`78`, `2.5`) save cleanly, blank/`0` still clears the cell, and `MUM 48 REMARKS` still accepts normal text.
 
 - [ ] Hover over a cell, click the status swatch, select Green (`Purchased`). Verify cell displays green status tag.
 
@@ -4644,6 +4676,12 @@ A standardized suite of 8 production-grade Excel (`.xlsx`) files is maintained d
 
 | **TC-RBAC1-06** | Notification Rules Manager Gating | Assign only `notification_settings.view` to User A and `notification_settings.manage` to User B. | User A sees rule list with `🔒 Read Only` badge and disabled toggles. User B has toggle switches active and can edit rule conditions and templates. |
 
+| **TC-NOTIF-01** | Bell Footer Link Permission Gating & Live WS Badge | Log in as a user without `notification_settings.view` (e.g. `User D`), open the topbar Notification Bell, and have Admin trigger a requirement quantity in a Mum column. | Bell badge updates live over WebSocket without waiting 30s; `⚙️ Configure Notification Rules & Alerts` link is hidden from the dropdown footer; only 1 `Requirement Added` notification arrives (no duplicate `Status Update` alert). |
+
+| **TC-NOTIF-02** | Planning Remarks & Non-Quantity Column Isolation | Enter text in `MUM 48 REMARKS` or `TALLY ENTRY POSTED (Y/N)` on a Shipment Planning sheet. | Zero bogus `Requirement Added: <text> pcs` notifications are dispatched; explicit status-dot changes (Blue/Green/Yellow) still dispatch `shipment_status_ordered` with URL-encoded links. |
+
+| **TC-NOTIF-03** | Notification Settings Username Search & Quick-Remove Safety | Log in as Admin, open `/notification-settings`, click `Edit` on a rule and search by `username`; click quick-remove `×` on two pills. | Users match by `username`, display name, full name, or email; quick-remove locks the rule row while in flight and updates cleanly without reverting earlier removals. |
+
 
 
 ---
@@ -4960,3 +4998,23 @@ A standardized suite of 8 production-grade Excel (`.xlsx`) files is maintained d
    - Run `pytest tests/test_wave5_contracts.py tests/test_wave4_perf_and_logging.py` -> verify `GET /api/v1/inquiries/sample-template` returns `200 text/csv`, `/api/v1/organizations/public` is registered once, and handled 4xx rollbacks emit zero `logger.exception` tracebacks.
    - Run `npx vitest run src/tests/Wave5And6UiRemediation.test.tsx` -> verify unauthenticated `/inquiries` redirects to `/login`, unauthorized `/planning` blocks mount, and `ylm-sess-*` local sessions skip central verify with terminal 401 halting repeat retries.
    - Verify `/inquiries` KPI counters (`Pending` + `Ongoing` + `Completed`) sum cleanly to `Total Order`, `/planning` Stuffing Date pills stay single-line (`nowrap`), and `/trash` scrolls horizontally without clipping Actions.
+
+## 44. MOBILE APP SUPPORT (`app/mobile`) — Bootstrap, Devices & Push
+
+**Scope:** server side of the Flutter app (`../Mobile_App`). No web UI changes.
+
+| # | Test | Expected |
+| --- | --- | --- |
+| 1 | `GET /api/v1/mobile/bootstrap` with a valid token | 200; `profile` equals `/auth/profile` data; `permissions` sorted; `branding.company_name`; `erp.key` = this ERP; `app_version.min_supported/latest` from env |
+| 2 | Same without token | 401 |
+| 3 | `POST /api/v1/mobile/devices` twice with the same `device_id` | Same `id` both times; second call updates `app_version`; one row only |
+| 4 | `GET /api/v1/mobile/devices` | Own rows only; current phone `is_current=true`; no `push_token` field in the response |
+| 5 | User B registers the same `device_id` / `push_token` after user A | User A's row loses its push token; user B's row has it |
+| 6 | `DELETE /api/v1/mobile/devices/{id}` on another user's device | 404 |
+| 7 | `DELETE` on own device | 200; `revoked_at` set; that phone's API calls now return 401 (session revoked); other logins of the user keep working |
+| 8 | Push disabled (default) | No calls to Firebase; `push_enabled=false` in bootstrap |
+| 9 | Push enabled + valid service account, create a notification (e.g. assign a task) | Phone receives it after the business transaction commits; nothing is sent if the transaction rolls back |
+| 10 | Firebase answers 404 / UNREGISTERED for a token | That device's `push_token` becomes NULL |
+| 11 | Migration `m0b1l2e3d4v5` upgrade twice, downgrade, upgrade | Idempotent; table dropped / re-created cleanly |
+
+Automated: `pytest tests/test_mobile_app.py` (8 tests).

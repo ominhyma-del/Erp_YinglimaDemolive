@@ -21,6 +21,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlencode
 
 from sqlalchemy import select, update
 
@@ -313,6 +314,7 @@ class PlanningService:
         user_id: uuid.UUID,
         username: str,
         auto_populate: bool = True,
+        create_base_columns: bool = True,
     ) -> PlanningSheet:
         name = name.strip()
         if not name:
@@ -382,22 +384,24 @@ class PlanningService:
             ("UNIT WEIGHT/PKG (KG)", PlanningColumnDataType.NUMBER, PlanningColumnSourceType.LINKED_LOOKUP, "product", "packaging_gross_weight"),
             ("CBM/PKG (KG)", PlanningColumnDataType.NUMBER, PlanningColumnSourceType.LINKED_LOOKUP, "product", "packaging_unit_cbm"),
         ]
-        created_cols = [
-            PlanningColumn(
-                sheet_id=sheet.id,
-                name=col_name,
-                data_type=data_type,
-                position=idx,
-                created_by=user_id,
-                source_type=source_type,
-                source_module=src_mod,
-                source_field=src_field,
-                auto_populate_enabled=(source_type == PlanningColumnSourceType.LINKED_LOOKUP),
-            )
-            for idx, (col_name, data_type, source_type, src_mod, src_field) in enumerate(base_columns)
-        ]
-        self.column_repository.session.add_all(created_cols)
-        await self.column_repository.session.flush()
+        if create_base_columns:
+            created_cols = [
+                PlanningColumn(
+                    sheet_id=sheet.id,
+                    name=col_name,
+                    data_type=data_type,
+                    position=idx,
+                    created_by=user_id,
+                    source_type=source_type,
+                    source_module=src_mod,
+                    source_field=src_field,
+                    is_locked=(source_type != PlanningColumnSourceType.MANUAL),
+                    auto_populate_enabled=(source_type == PlanningColumnSourceType.LINKED_LOOKUP),
+                )
+                for idx, (col_name, data_type, source_type, src_mod, src_field) in enumerate(base_columns)
+            ]
+            self.column_repository.session.add_all(created_cols)
+            await self.column_repository.session.flush()
 
         if auto_populate:
             try:
@@ -461,30 +465,36 @@ class PlanningService:
         if await self.sheet_repository.get_by_name(name):
             raise ConflictException(f"A sheet named {name!r} already exists.")
 
-        target_org_id = source_sheet.organization_id
-        target_branch_id = source_sheet.branch_id
-        if target_org_id is None or not target_branch_id:
-            if self.company_repository:
-                companies = await self.company_repository.list(limit=1)
-                if companies:
-                    target_org_id = target_org_id or companies[0].id
-                    branches = companies[0].branches or []
-                    if branches and isinstance(branches[0], dict):
-                        target_branch_id = target_branch_id or str(branches[0].get("id", ""))
-        if target_org_id is None or not target_branch_id:
-            raise BadRequestException(
-                "Source sheet has no associated organization or branch. "
-                "Please configure an organization and branch before duplicating."
-            )
+        target_buyer_id = source_sheet.buyer_id if organization_id is None else None
+        target_buyer_branch_name = source_sheet.buyer_branch_name if target_buyer_id is not None else None
+        target_org_id = organization_id if organization_id is not None else source_sheet.organization_id
+        target_branch_id = branch_id if branch_id is not None else source_sheet.branch_id
+        if target_buyer_id is None:
+            if target_org_id is None or not target_branch_id:
+                if self.company_repository:
+                    companies = await self.company_repository.list(limit=1)
+                    if companies:
+                        target_org_id = target_org_id or companies[0].id
+                        branches = companies[0].branches or []
+                        if branches and isinstance(branches[0], dict):
+                            target_branch_id = target_branch_id or str(branches[0].get("id", ""))
+            if target_org_id is None or not target_branch_id:
+                raise BadRequestException(
+                    "Source sheet has no associated organization or branch. "
+                    "Please configure an organization and branch before duplicating."
+                )
 
         new_sheet = await self.create_sheet(
             name=name,
             organization_id=target_org_id,
             branch_id=target_branch_id,
+            buyer_id=target_buyer_id,
+            buyer_branch_name=target_buyer_branch_name,
             description=description,
             user_id=user_id,
             username=username,
-            auto_populate=True,
+            auto_populate=False,
+            create_base_columns=False,
         )
         # create_sheet() always defaults mum_group_label to "Mum" via the
         # ORM column default -- overwrite it with the requested one before
@@ -1664,6 +1674,7 @@ class PlanningService:
         self, sheet_id: uuid.UUID, column_id: uuid.UUID, *, name: str, user_id: uuid.UUID, username: str
     ) -> PlanningColumn:
         column = await self._get_column_or_raise(sheet_id, column_id)
+        await self.check_column_role_lock(column_id, user_id=user_id)
         name = name.strip()
         if not name:
             raise BadRequestException("Column name is required.")
@@ -1707,6 +1718,7 @@ class PlanningService:
     ) -> PlanningColumn:
         """Move a column to ``new_position``, re-sequencing every column between the old and new spot."""
         column = await self._get_column_or_raise(sheet_id, column_id)
+        await self.check_column_role_lock(column_id, user_id=user_id)
         columns = await self.column_repository.list_for_sheet(sheet_id)
         new_position = max(0, min(new_position, len(columns) - 1))
         old_position = column.position
@@ -1718,7 +1730,7 @@ class PlanningService:
             await self.column_repository.shift_positions_after(sheet_id, old_position + 1, delta=-1)
         else:
             await self.column_repository.shift_positions_after(sheet_id, old_position, delta=-1)
-            await self.column_repository.shift_positions_after(sheet_id, new_position + 1, delta=1)
+            await self.column_repository.shift_positions_after(sheet_id, new_position, delta=1)
 
         column = await self.column_repository.update(column, position=new_position, updated_by=user_id)
         await self._record_change(
@@ -1737,6 +1749,7 @@ class PlanningService:
         self, sheet_id: uuid.UUID, column_id: uuid.UUID, *, user_id: uuid.UUID, username: str
     ) -> None:
         column = await self._get_column_or_raise(sheet_id, column_id)
+        await self.check_column_role_lock(column_id, user_id=user_id)
         col_name_lower = column.name.strip().lower()
         if col_name_lower in ("item", "test(y/n)", "approval date") or "test (y/n)" in col_name_lower:
             raise BadRequestException(f"System column '{column.name}' cannot be deleted.")
@@ -3068,12 +3081,28 @@ class PlanningService:
             for c in all_cells_for_rows:
                 cells_by_row.setdefault(c.row_id, {})[c.column_id] = c
 
+            sheets_by_id: dict[uuid.UUID, PlanningSheet] = {}
             for row_id in all_row_ids:
                 row = rows_by_id.get(row_id)
                 if row is None:
                     continue
                 if row.sheet_id not in columns_by_sheet:
                     columns_by_sheet[row.sheet_id] = await self.column_repository.list_for_sheet(row.sheet_id)
+                if row.sheet_id not in sheets_by_id:
+                    sheet_obj = await self.sheet_repository.get_by_id(row.sheet_id)
+                    if sheet_obj is not None:
+                        sheets_by_id[row.sheet_id] = sheet_obj
+                sheet_obj = sheets_by_id.get(row.sheet_id)
+                if (
+                    sheet_obj is not None
+                    and sheet_obj.item_source_type != PlanningColumnSourceType.MANUAL
+                    and sheet_obj.item_source_module == source_module_key
+                    and row.linked_record_id == record_id
+                ):
+                    new_label = await self.compute_row_item_display(sheet_obj, row)
+                    if new_label and new_label != row.label:
+                        await self.row_repository.update(row, label=new_label)
+                        touched += 1
                 sheet_columns = columns_by_sheet[row.sheet_id]
                 for column in sheet_columns:
                     if column.source_type == PlanningColumnSourceType.MANUAL:
@@ -3293,8 +3322,11 @@ class PlanningService:
             if is_remarks:
                 result[str(column.id)] = cell.value if cell else None
             elif is_approval_date:
+                manual_appr = cell.value if (cell and cell.value and cell.value.strip()) else None
                 result[str(column.id)] = (
-                    mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None
+                    manual_appr
+                    if manual_appr is not None
+                    else (mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None)
                 )
             else:
                 result[str(column.id)] = await self.compute_cell_display_value(
@@ -3387,7 +3419,7 @@ class PlanningService:
             await self.row_repository.shift_positions_after(sheet_id, old_position + 1, delta=-1)
         else:
             await self.row_repository.shift_positions_after(sheet_id, old_position, delta=-1)
-            await self.row_repository.shift_positions_after(sheet_id, new_position + 1, delta=1)
+            await self.row_repository.shift_positions_after(sheet_id, new_position, delta=1)
 
         row = await self.row_repository.update(row, position=new_position, updated_by=user_id)
         await self._record_change(
@@ -3441,7 +3473,7 @@ class PlanningService:
     ) -> PlanningCell:
         row = await self._get_row_or_raise(sheet_id, row_id)
         column = await self._get_column_or_raise(sheet_id, column_id)
-        if column.is_locked:
+        if column.is_locked or column.source_type != PlanningColumnSourceType.MANUAL:
             raise ForbiddenException(f"Column '{column.name}' is locked and cannot be edited directly.")
         await self.check_column_role_lock(column_id, user_id=user_id)
 
@@ -3505,20 +3537,28 @@ class PlanningService:
                 value = val_upper
 
         is_mum_col = _is_pure_mum_column(column.name, label=mum_label)
+        is_numeric_quantity_col = is_mum_col or (
+            column.data_type == PlanningColumnDataType.NUMBER
+            and not remarks_match
+            and not is_test_yn_column
+            and not is_approval_date_column
+        )
         is_zero_or_blank = False
-        if is_mum_col:
+        if is_numeric_quantity_col:
             if value is None or not value.strip():
                 is_zero_or_blank = True
                 value = None
             else:
-                try:
-                    if float(value.strip()) == 0:
-                        is_zero_or_blank = True
-                        value = None
-                    else:
-                        value = value.strip()
-                except ValueError:
-                    value = value.strip()
+                cleaned_num = value.strip()
+                if cleaned_num.startswith("."):
+                    cleaned_num = f"0{cleaned_num}"
+                if not re.fullmatch(r"\d+(?:\.\d+)?", cleaned_num):
+                    raise BadRequestException(f"Only numbers are allowed in '{column.name}'.")
+                if float(cleaned_num) == 0:
+                    is_zero_or_blank = True
+                    value = None
+                else:
+                    value = cleaned_num
 
         old_value = cell.value if cell else None
         if cell is None:
@@ -3606,6 +3646,7 @@ class PlanningService:
                             prefetched_cell=cell,
                             prefetched_mum_label=mum_label,
                             defer_notifications=defer_notifications,
+                            suppress_status_notification=True,
                         )
                     except (BadRequestException, ForbiddenException):
                         pass
@@ -3627,6 +3668,7 @@ class PlanningService:
                             prefetched_cell=cell,
                             prefetched_mum_label=mum_label,
                             defer_notifications=defer_notifications,
+                            suppress_status_notification=True,
                         )
                     except (BadRequestException, ForbiddenException):
                         pass
@@ -3667,21 +3709,34 @@ class PlanningService:
                         rem_cell = cells_by_col_id.get(col.id)
                         out_derived_values[str(col.id)] = rem_cell.value if rem_cell else None
                     elif is_appr:
+                        appr_cell = cells_by_col_id.get(col.id)
+                        manual_appr = appr_cell.value if (appr_cell and appr_cell.value and appr_cell.value.strip()) else None
                         out_derived_values[str(col.id)] = (
-                            mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None
+                            manual_appr
+                            if manual_appr is not None
+                            else (mum_approval_dates[min(mum_approval_dates.keys())] if mum_approval_dates else None)
                         )
                     else:
                         out_derived_values[str(col.id)] = computed_display_values.get(col.id)
 
-            if value is not None and value.strip() and not is_test_yn_column and not is_approval_date_column:
+            is_requirement_col = is_mum_col or (
+                bool(column.enable_status_color)
+                and not is_test_yn_column
+                and not is_approval_date_column
+                and not remarks_match
+                and "y/n" not in col_name_check
+                and "remarks" not in col_name_check
+            )
+            if is_requirement_col and not is_zero_or_blank and value is not None and value.strip():
                 sheet_name = sheet_for_row.name if sheet_for_row else "Shipment Sheet"
                 item_name = row.label or "Item"
                 col_name = column.name or "Requirement"
+                planning_qs = urlencode({"sheet": sheet_name, "sheet_id": str(sheet_id), "row_id": str(row_id)})
                 notif_payload = {
                     "event_key": "shipment_requirement_raised",
                     "title": f"Requirement Added: {value} pcs - {item_name}",
                     "message": f"{username} entered {value} in column '{col_name}' for item '{item_name}' on sheet '{sheet_name}'.",
-                    "link": f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
+                    "link": f"/planning?{planning_qs}",
                     "sender_id": user_id,
                 }
                 if defer_notifications is not None:
@@ -3715,6 +3770,7 @@ class PlanningService:
         prefetched_cell: Any = _UNSET,
         prefetched_mum_label: Any = _UNSET,
         defer_notifications: list[dict[str, Any]] | None = None,
+        suppress_status_notification: bool = False,
     ) -> PlanningCell:
         """
         Attach/clear a CRM-style status tag on any cell (admin's choice of cell, not restricted to a fixed column).
@@ -3839,18 +3895,19 @@ class PlanningService:
                     description=f"Changed status on '{row.label}' / '{column.name}' from {old_status!r} to {new_status!r}.",
                 )
 
-            if new_status in ("blue_ordered", "green_purchased", "yellow_dispatched"):
+            if not suppress_status_notification and new_status in ("blue_ordered", "green_purchased", "yellow_dispatched"):
                 sheet = await self.sheet_repository.get_by_id(sheet_id)
                 sheet_name = sheet.name if sheet else "Shipment Sheet"
                 item_name = row.label or "Item"
                 col_name = column.name or "Requirement"
                 qty_str = f" ({cell.value} pcs)" if cell and cell.value else ""
                 status_name = new_status.replace("_", " ").title()
+                planning_qs = urlencode({"sheet": sheet_name, "sheet_id": str(sheet_id), "row_id": str(row_id)})
                 status_notif_payload = {
                     "event_key": "shipment_status_ordered",
                     "title": f"Status Update: {item_name} marked as {status_name}",
                     "message": f"{username} updated '{item_name}'{qty_str} on sheet '{sheet_name}' ({col_name}) to {status_name}.",
-                    "link": f"/planning?sheet={sheet_name}&sheet_id={sheet_id}&row_id={row_id}",
+                    "link": f"/planning?{planning_qs}",
                     "sender_id": user_id,
                 }
                 if defer_notifications is not None:

@@ -195,6 +195,7 @@ class SupplierRepository(BaseRepository[Supplier]):
         conditions.append(
             exists().where(
                 SupplierContact.supplier_id == Supplier.id,
+                SupplierContact.deleted_at.is_(None),
                 or_(*contact_conds),
             )
         )

@@ -1,7 +1,7 @@
 # Enterprise ERP System — Unified Architecture, Feature & Technical Manual
 
 > **System Version:** 1.2.0 (Production)  
-> **Last Updated:** September 24, 2026 (Commercial Invoice & Packing List Official Trade Documents Export Engine; Dual-Sheet Excel & Isolated A4 PDF Print; Clean Architecture & Zero Regressions)  
+> **Last Updated:** November 26, 2026 (Mobile App support module: bootstrap, devices, FCM push)  
 > **Repository:** `https://github.com/rupeshinhyma-oss/Yinglima_ERP.git`  
 > **Architectural Pattern:** Modular Async Monolith (FastAPI) + React 18 SPA (Vite) + Real-Time WebSocket Event Bus  
 > **Target Audience:** Systems Architects, Software Engineers, DevOps, and Autonomous AI Coding Assistants.  
@@ -1135,3 +1135,33 @@ To guarantee that local development (`localhost` / LAN) and cloud deployments (`
 ---
 *Maintained and verified for Inhyma Solutions Enterprise ERP (Yinglima Node). Last updated: November 27, 2026 (Company Logo DB Storage [`z0a1b2c3d4e7`], `/organizations/logo` Endpoints, Blank-State White UI & Safe Replacement; Live Multi-Worker Permission Enforcement; Environment-Isolated Cross-ERP URL Resolution & Zero-Hardcoded-Port Architecture, Sale Process Inwarded Local Purchase Costing, Multi-Field Digit-Normalized Search, Federation Resilience, Winsock DNS Platform Gating, Inbound Email DB Deduplication, Seed First-Install Protection, SSO Deactivated Account Guards, Database-Backed Branding, Universal Filter Standardization).*
 
+## 17. Mobile App (Flutter) Support Module — `app/mobile`
+
+Additive module for the Flutter mobile app (`../Mobile_App`). The app uses every existing REST endpoint exactly like the web app; this module only adds what a phone needs.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/mobile/bootstrap` | Bearer | Profile (same fields as `/auth/profile`), roles, effective permissions, branding (same logo rule as `/organizations/public`), ERP identity, app-version policy, push on/off, server time — one call after sign-in / ERP switch |
+| POST | `/api/v1/mobile/devices` | Bearer | Register / refresh this phone (`device_id` per install, platform, device name, OS, app version, optional FCM `push_token`). Idempotent per (user, device_id). Links the row to the caller's login session |
+| GET | `/api/v1/mobile/devices` | Bearer | Caller's own phones (`has_push_token`, `is_current`; the token itself is never returned) |
+| DELETE | `/api/v1/mobile/devices/{id}` | Bearer | Sign one of the caller's phones out: sets `revoked_at`, clears its push token and revokes exactly that login session (`AuthService.revoke_session`) |
+
+**Files:** `app/mobile/{models,schemas,service,push,routes}.py`, migration `alembic/versions/m0b1l2e3d4v5_create_mobile_devices_table.py`, tests `tests/test_mobile_app.py`. Router mounted in `app/api/v1/router.py`; push hooks registered in `app/main.py`; model imported in `alembic/env.py`.
+
+**Table `mobile_devices`:** `id`, `user_id` (FK users, cascade), `device_id`, `platform`, `device_name`, `os_version`, `app_version`, `push_token`, `session_id`, `last_seen_at`, `revoked_at`, timestamps; unique (`user_id`, `device_id`). Rows are never hard-deleted by the app.
+
+**Shared phones:** registering a phone moves its push token (matched by `device_id` or token) away from any other user, so no one receives another person's notifications.
+
+**Push (FCM HTTP v1):** an ORM `after_insert` hook on `Notification` remembers new rows on the DB session; on `after_commit` they are pushed in a background task with its own session (rolled-back transactions never push; requests never wait for Firebase; failures are logged and swallowed). Tokens Firebase reports as unregistered are cleared. Inert unless configured.
+
+**Environment variables:** `MOBILE_MIN_APP_VERSION` (forced-update floor), `MOBILE_LATEST_APP_VERSION` (optional-update prompt), `MOBILE_PUSH_ENABLED` (default `false`), `FCM_PROJECT_ID`, `FCM_SERVICE_ACCOUNT_JSON` (JSON or base64 JSON).
+
+## Forced password change removed (November 2026)
+
+The system no longer forces anyone to change their password. Users change it from Profile (web) or Profile › Change password (mobile) whenever they want.
+
+* `AuthService._set_password` always stores `must_change_password = False` (the `require_change_on_next_login` argument is ignored); admin password resets no longer set `PASSWORD_CHANGE_REQUIRED`.
+* A successful login clears the flag / status on any account still carrying it; migration `n0f0r1c2e3p4_remove_forced_password_change` clears it for every account on deploy.
+* `POST /auth/forgot-password` no longer changes the account. It creates a `PASSWORD_RESET_REQUEST` notification (link `/users`) for every active `super_admin` / `admin`, which is also pushed to their phones when mobile push is on. The response stays the same whether or not the account exists.
+* Web: the forced-change modal in `AppShell.tsx` is switched off and the "Must Change Password" row is removed from the user detail view in `Users.tsx`.
+* Tests: `tests/test_no_forced_password_change.py`.

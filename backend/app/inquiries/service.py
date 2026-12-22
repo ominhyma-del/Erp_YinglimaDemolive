@@ -141,7 +141,12 @@ class InquiryService:
         return inquiry
 
     async def get_or_create_consignment(
-        self, *, buyer_id: uuid.UUID, consignment_code_id: uuid.UUID, user_id: uuid.UUID
+        self,
+        *,
+        buyer_id: uuid.UUID,
+        consignment_code_id: uuid.UUID,
+        user_id: uuid.UUID,
+        branch_id: str | None = None,
     ) -> Inquiry:
         """
         Fetch the consignment for (buyer, consignment_code), creating it on first use.
@@ -156,8 +161,15 @@ class InquiryService:
             raise BadRequestException("The specified buyer does not exist.")
         code = await self.consignment_code_repository.get_by_id(consignment_code_id)
         if code is None:
-            # Check if it was in trash
-            code = await self.consignment_code_repository.get_any_by_code(str(consignment_code_id))
+            # Check if it was soft-deleted in trash by primary key ID
+            from sqlalchemy import select as _select
+            from app.inquiries.models import ConsignmentCode as _ConsignmentCode
+
+            code = (
+                await self.consignment_code_repository.session.execute(
+                    _select(_ConsignmentCode).where(_ConsignmentCode.id == consignment_code_id)
+                )
+            ).scalar_one_or_none()
             if code and code.deleted_at is not None:
                 code.deleted_at = None
                 await self.consignment_code_repository.update(code)
@@ -168,13 +180,19 @@ class InquiryService:
 
         existing = await self.inquiry_repository.get_any_by_buyer_and_code(buyer_id, consignment_code_id)
         if existing is not None:
+            updates: dict[str, Any] = {}
             if existing.deleted_at is not None:
-                # Consignment is in Trash! Revive it so new items are attached seamlessly!
-                existing.deleted_at = None
-                await self.inquiry_repository.update(existing)
+                updates["deleted_at"] = None
+            if branch_id and not existing.branch_id:
+                updates["branch_id"] = branch_id
+            if updates:
+                await self.inquiry_repository.update(existing, **updates)
             return existing
         return await self.inquiry_repository.create(
-            buyer_id=buyer_id, consignment_code_id=consignment_code_id, created_by=user_id
+            buyer_id=buyer_id,
+            consignment_code_id=consignment_code_id,
+            branch_id=branch_id,
+            created_by=user_id,
         )
 
     async def list_companies_summary(self) -> list[dict]:
@@ -310,8 +328,41 @@ class InquiryService:
         )
 
     async def delete_consignment(self, inquiry_id: uuid.UUID) -> None:
-        """Document: Layer-1 list Action "Delete"."""
+        """Soft-delete consignment and cascade soft-delete to its items, quotations, RFQs, and consignment code."""
+        from sqlalchemy import select as _select, update as _update
+        from app.inquiries.models import Quotation as _Quotation, RFQ as _RFQ
+
         inquiry = await self.get_inquiry_or_raise(inquiry_id)
+        now = _utcnow()
+        session = self.inquiry_repository.session
+
+        item_ids = list(
+            (
+                await session.execute(
+                    _select(InquiryItem.id).where(
+                        InquiryItem.inquiry_id == inquiry_id,
+                        InquiryItem.deleted_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+        )
+        if item_ids:
+            await session.execute(
+                _update(_Quotation)
+                .where(_Quotation.inquiry_item_id.in_(item_ids), _Quotation.deleted_at.is_(None))
+                .values(deleted_at=now)
+            )
+            await session.execute(
+                _update(_RFQ)
+                .where(_RFQ.inquiry_item_id.in_(item_ids), _RFQ.deleted_at.is_(None))
+                .values(deleted_at=now)
+            )
+            await session.execute(
+                _update(InquiryItem)
+                .where(InquiryItem.id.in_(item_ids), InquiryItem.deleted_at.is_(None))
+                .values(deleted_at=now)
+            )
+
         await self.inquiry_repository.delete(inquiry)
         if inquiry.consignment_code_id:
             cc = await self.consignment_code_repository.get_by_id(inquiry.consignment_code_id)
@@ -343,6 +394,7 @@ class InquiryService:
         product_specs_remarks: str | None,
         status: InquiryItemStatus,
         user_id: uuid.UUID,
+        branch_id: str | None = None,
     ) -> InquiryItem:
         """
         Add one product line to a consignment (creating the consignment header on first use).
@@ -355,7 +407,7 @@ class InquiryService:
             raise BadRequestException("The specified product does not exist.")
 
         inquiry = await self.get_or_create_consignment(
-            buyer_id=buyer_id, consignment_code_id=consignment_code_id, user_id=user_id
+            buyer_id=buyer_id, consignment_code_id=consignment_code_id, user_id=user_id, branch_id=branch_id
         )
 
         now = _utcnow()
@@ -384,12 +436,13 @@ class InquiryService:
         consignment_code_id: uuid.UUID,
         items_payload: list[dict],
         user_id: uuid.UUID,
+        branch_id: str | None = None,
     ) -> list[InquiryItem]:
         """
         Add multiple product lines to a consignment in a single roundtrip.
         """
         inquiry = await self.get_or_create_consignment(
-            buyer_id=buyer_id, consignment_code_id=consignment_code_id, user_id=user_id
+            buyer_id=buyer_id, consignment_code_id=consignment_code_id, user_id=user_id, branch_id=branch_id
         )
         now = _utcnow()
         created_items = []
@@ -428,6 +481,8 @@ class InquiryService:
         filename: str,
         raw_bytes: bytes,
         user_id: uuid.UUID,
+        *,
+        allow_approve: bool = True,
     ) -> Any:
         """
         Validate and import product line items from an uploaded CSV/XLSX file into a consignment.
@@ -507,30 +562,31 @@ class InquiryService:
                 })
                 continue
 
-            # 3. Determine Status
+            # 3. Determine Status (only honor APPROVED if caller has inquiry.approve permission)
             st = (
                 InquiryItemStatus.APPROVED
-                if raw_status in ("approved", "yes", "true", "1")
+                if allow_approve and raw_status in ("approved", "yes", "true", "1")
                 else InquiryItemStatus.PROPOSED
             )
 
-            # 4. Create InquiryItem
+            # 4. Create InquiryItem inside a SAVEPOINT so one DB error never aborts subsequent rows
             try:
-                await self.item_repository.create(
-                    inquiry_id=inquiry.id,
-                    product_id=product.id,
-                    uom_id=product.uom_id,
-                    quantity=qty,
-                    brand_preference=brand_pref,
-                    product_specs_remarks=specs_remarks,
-                    status=st,
-                    proposed_at=now,
-                    proposed_by=user_id,
-                    approved_at=now if st == InquiryItemStatus.APPROVED else None,
-                    approved_by=user_id if st == InquiryItemStatus.APPROVED else None,
-                    tally_entry_posted=False,
-                    requires_license=bool(getattr(product, "license_certificate_required", None)),
-                )
+                async with self.item_repository.session.begin_nested():
+                    await self.item_repository.create(
+                        inquiry_id=inquiry.id,
+                        product_id=product.id,
+                        uom_id=product.uom_id,
+                        quantity=qty,
+                        brand_preference=brand_pref,
+                        product_specs_remarks=specs_remarks,
+                        status=st,
+                        proposed_at=now,
+                        proposed_by=user_id,
+                        approved_at=now if st == InquiryItemStatus.APPROVED else None,
+                        approved_by=user_id if st == InquiryItemStatus.APPROVED else None,
+                        tally_entry_posted=False,
+                        requires_license=bool(getattr(product, "license_certificate_required", None)),
+                    )
                 summary.created += 1
             except Exception as ex:
                 summary.failed += 1
@@ -561,7 +617,10 @@ class InquiryService:
         if new_quantity is not None and new_quantity <= 0:
             raise BadRequestException("Quantity must be greater than zero.")
 
-        changes = {k: v for k, v in field_values.items() if v is not None}
+        nullable_fields = {"brand_preference", "product_specs_remarks", "procurement_remarks"}
+        changes = {
+            k: v for k, v in field_values.items() if v is not None or k in nullable_fields
+        }
         if changes:
             await self.item_repository.update(item, **changes)
             await self._refresh_rollup(inquiry_id)
@@ -679,10 +738,12 @@ class InquiryService:
             quantity=data.quantity,
             unit_price=data.unit_price,
             total_cost=data.total_cost,
-            currency=data.currency or "CNY",
+            currency=(data.currency or "CNY").upper(),
             expected_receiving_date=exp_date,
             terms_and_conditions=data.terms_and_conditions,
             remarks=data.remarks,
+            attachment_url=data.attachment_url,
+            attachment_filename=data.attachment_filename,
             status=QuotationStatus.PENDING,
             created_by=user_id,
         )
@@ -782,27 +843,21 @@ class InquiryService:
             raise NotFoundException("Quotation not found.")
 
         item_id = quote.inquiry_item_id
+        was_approved_quote = quote.status in (QuotationStatus.APPROVED, QuotationStatus.PO_CREATED)
         await self.quotation_repository.delete(quote)
 
-        # Sync inquiry item status with remaining quotations:
-        if self.item_repository:
+        # Only resync item back to PROPOSED if the deleted quote was itself APPROVED/PO_CREATED
+        # and no other approved/PO-created quotes remain (never un-approve manually approved items).
+        if self.item_repository and was_approved_quote:
             approved_count = await self.quotation_repository.count_approved_for_item(item_id)
             item = await self.item_repository.get_by_id(item_id)
-            if item:
-                if approved_count > 0:
-                    await self.item_repository.update(
-                        item,
-                        status=InquiryItemStatus.APPROVED,
-                        approved_at=_utcnow(),
-                        approved_by=user_id,
-                    )
-                else:
-                    await self.item_repository.update(
-                        item,
-                        status=InquiryItemStatus.PROPOSED,
-                        approved_at=None,
-                        approved_by=None,
-                    )
+            if item and approved_count == 0:
+                await self.item_repository.update(
+                    item,
+                    status=InquiryItemStatus.PROPOSED,
+                    approved_at=None,
+                    approved_by=None,
+                )
                 await self._refresh_rollup(item.inquiry_id)
 
         return quote

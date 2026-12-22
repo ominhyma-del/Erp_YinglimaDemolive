@@ -242,16 +242,23 @@ def evaluate_formula(expression: str, *, row_values: dict[str, float]) -> float:
             return _eval(node.body)
         if isinstance(node, ast.BinOp):
             left, right = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise FormulaError("Exponent too large in formula.")
             fn = _ALLOWED_BINOPS[type(node.op)]
             try:
                 return fn(left, right)
             except ZeroDivisionError as exc:
                 raise FormulaError("Formula divides by zero.") from exc
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise FormulaError(f"Invalid arithmetic operation in formula: {exc}") from exc
         if isinstance(node, ast.UnaryOp):
             return _ALLOWED_UNARYOPS[type(node.op)](_eval(node.operand))
         if isinstance(node, ast.Call):
             fn = _ALLOWED_FUNCTIONS[node.func.id]
-            return fn(*(_eval(arg) for arg in node.args))
+            try:
+                return fn(*(_eval(arg) for arg in node.args))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise FormulaError(f"Invalid arguments to {node.func.id}(): {exc}") from exc
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name):

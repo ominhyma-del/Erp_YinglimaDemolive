@@ -100,7 +100,12 @@ export function invalidateLookupCache(apiBase?: string) {
   }
 }
 
-export function useLookup<T>(apiBase: string, pageSize = 250, includeInactive = false): LookupResult<T> {
+export function useLookup<T>(
+  apiBase: string,
+  pageSize = 250,
+  includeInactive = false,
+  enabled = true
+): LookupResult<T> {
   const [version, setVersion] = useState(0);
   const reload = useCallback(() => {
     invalidateLookupCache(apiBase);
@@ -146,6 +151,7 @@ export function useLookup<T>(apiBase: string, pageSize = 250, includeInactive = 
   const [loaded, setLoaded] = useState<boolean>(Boolean(isFresh));
 
   useEffect(() => {
+    if (!enabled) return;
     const cachedEntry = lookupCache.get(cacheKey);
     const fresh = cachedEntry && Date.now() - cachedEntry.timestamp < CACHE_TTL_MS;
     if (fresh) {
@@ -185,7 +191,7 @@ export function useLookup<T>(apiBase: string, pageSize = 250, includeInactive = 
     return () => {
       cancelled = true;
     };
-  }, [apiBase, pageSize, cacheKey, includeInactive, version]);
+  }, [apiBase, pageSize, cacheKey, includeInactive, version, enabled]);
 
   return useMemo(() => ({ items, loaded, reload }), [items, loaded, reload]);
 }

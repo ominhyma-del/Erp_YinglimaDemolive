@@ -7,12 +7,15 @@ and dispatching events to mapped roles/departments and users.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from datetime import date
 from typing import Any, Sequence
 
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, object_session
 
 from app.notifications.models import Notification, NotificationRule
 from app.notifications.schemas import NotificationRuleUpdate
@@ -20,6 +23,97 @@ from app.rbac.models import Role, RoleAssignmentStatus, UserRole
 from app.users.models import User, UserStatus
 
 logger = logging.getLogger("notifications")
+
+_WS_PENDING_KEY = "_pending_ws_notifications"
+_ws_hooks_registered = False
+_ws_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _truncate_str(value: str | None, max_len: int, *, ellipsis: bool = False) -> str | None:
+    if value is None:
+        return None
+    if len(value) <= max_len:
+        return value
+    if ellipsis and max_len > 3:
+        return value[: max_len - 3] + "..."
+    return value[:max_len]
+
+
+def _remember_ws_notification(_mapper: Any, _connection: Any, target: Any) -> None:
+    session = object_session(target)
+    if session is None:
+        return
+    user_id = getattr(target, "user_id", None)
+    if user_id is None:
+        return
+    session.info.setdefault(_WS_PENDING_KEY, []).append(
+        {
+            "id": str(getattr(target, "id", "") or uuid.uuid4()),
+            "user_id": str(user_id),
+            "type": getattr(target, "type", None),
+            "module": getattr(target, "module", None),
+            "title": getattr(target, "title", None),
+        }
+    )
+
+
+def _on_ws_commit(session: Session) -> None:
+    pending = session.info.pop(_WS_PENDING_KEY, None)
+    if not pending:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _broadcast() -> None:
+        try:
+            from app.events.channels import user_channel
+            from app.events.dispatcher import EventDispatcher
+            from app.events.models import Event
+
+            dispatcher = EventDispatcher()
+            for item in pending:
+                try:
+                    uid = uuid.UUID(item["user_id"])
+                except (ValueError, TypeError):
+                    continue
+                ev = Event(
+                    event_type="notification.created",
+                    entity="notification",
+                    entity_id=item["id"],
+                    user_id=uid,
+                    changes={
+                        "type": item.get("type"),
+                        "module": item.get("module"),
+                        "title": item.get("title"),
+                    },
+                )
+                await dispatcher.publish(user_channel(uid), ev)
+        except Exception:  # noqa: BLE001
+            logger.exception("Live notification WebSocket broadcast failed.")
+
+    task = loop.create_task(_broadcast())
+    _ws_background_tasks.add(task)
+    task.add_done_callback(_ws_background_tasks.discard)
+
+
+def _on_ws_rollback(session: Session, *_: Any) -> None:
+    session.info.pop(_WS_PENDING_KEY, None)
+
+
+def register_notification_live_hooks() -> None:
+    """Attach after-commit WebSocket notification hooks once per process (idempotent)."""
+    global _ws_hooks_registered
+    if _ws_hooks_registered:
+        return
+    event.listen(Notification, "after_insert", _remember_ws_notification)
+    event.listen(Session, "after_commit", _on_ws_commit)
+    event.listen(Session, "after_rollback", _on_ws_rollback)
+    _ws_hooks_registered = True
+
+
+register_notification_live_hooks()
 
 
 def _parse_uuid_list(values: Sequence[Any] | None) -> list[uuid.UUID]:
@@ -97,6 +191,9 @@ class NotificationService:
 
         if changed:
             await db.flush()
+            info = getattr(db, "info", None)
+            if isinstance(info, dict):
+                info["_notification_rules_pruned"] = True
 
         return rules
 
@@ -213,15 +310,18 @@ class NotificationService:
         for uid in _parse_uuid_list(rule.user_ids):
             candidate_ids.add(uid)
 
-        # 2. Parse mapped role/department IDs and find active member users of active roles
+        # 2. Parse mapped role/department IDs and find active, non-expired member users of active roles
         role_uuids = _parse_uuid_list(rule.role_ids)
         if role_uuids:
+            today = date.today()
             stmt = (
                 select(UserRole.user_id)
                 .join(Role, Role.id == UserRole.role_id)
                 .where(
                     UserRole.role_id.in_(role_uuids),
                     UserRole.status == RoleAssignmentStatus.ACTIVE,
+                    or_(UserRole.effective_from.is_(None), UserRole.effective_from <= today),
+                    or_(UserRole.effective_to.is_(None), UserRole.effective_to >= today),
                     Role.deleted_at.is_(None),
                 )
             )
@@ -249,21 +349,34 @@ class NotificationService:
         if not recipient_ids:
             return []
 
-        # 4. Create notification records in bulk
-        for r_user_id in recipient_ids:
-            notif = Notification(
-                user_id=r_user_id,
-                sender_id=sender_id,
-                type=rule.event_key,
-                module=rule.module,
-                title=title,
-                message=message,
-                link=link,
-                is_read=False,
-            )
-            db.add(notif)
+        # 4. Create notification records in bulk (safely truncated + SAVEPOINT isolated so failures never poison caller tx)
+        safe_type = _truncate_str(rule.event_key, 50) or "notification"
+        safe_module = _truncate_str(rule.module, 50)
+        safe_title = _truncate_str(title, 255, ellipsis=True) or "Notification"
+        safe_link = link if (link is None or len(link) <= 255) else None
 
-        await db.flush()
+        def _add_records() -> None:
+            for r_user_id in recipient_ids:
+                notif = Notification(
+                    user_id=r_user_id,
+                    sender_id=sender_id,
+                    type=safe_type,
+                    module=safe_module,
+                    title=safe_title,
+                    message=message,
+                    link=safe_link,
+                    is_read=False,
+                )
+                db.add(notif)
+
+        if isinstance(db, AsyncSession):
+            async with db.begin_nested():
+                _add_records()
+                await db.flush()
+        else:
+            _add_records()
+            await db.flush()
+
         logger.info(f"Dispatched notification '{event_key}' to {len(recipient_ids)} recipients.")
         return list(recipient_ids)
 

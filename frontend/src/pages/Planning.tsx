@@ -1072,6 +1072,7 @@ function GridCell({
   width,
   disabledReason,
   onDisabledClick,
+  numericOnly,
 }: {
   value: string | null | undefined;
   displayValue: string | null | undefined;
@@ -1099,6 +1100,8 @@ function GridCell({
   /** If provided, prevents editing and displays as disabled with tooltip/toast. */
   disabledReason?: string;
   onDisabledClick?: () => void;
+  /** Restricts input to non-negative decimal numbers only (quantity columns). */
+  numericOnly?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value ?? "");
@@ -1121,12 +1124,44 @@ function GridCell({
   const effectiveSwatch = hasValidValue ? swatch : undefined;
 
   useEffect(() => {
+    if (!editing) {
+      setDraft(value ?? "");
+    }
+  }, [value, editing]);
+
+  useEffect(() => {
     if (editing) inputRef.current?.focus();
   }, [editing]);
 
+  function sanitizeNumericDraft(raw: string): string {
+    const cleaned = raw.replace(/[^0-9.]/g, "");
+    const firstDot = cleaned.indexOf(".");
+    if (firstDot === -1) return cleaned;
+    return cleaned.slice(0, firstDot + 1) + cleaned.slice(firstDot + 1).replace(/\./g, "");
+  }
+
   function commit() {
     setEditing(false);
-    if (draft !== (value ?? "")) onSave(draft);
+    let finalDraft = draft;
+    if (numericOnly) {
+      const trimmed = draft.trim();
+      if (trimmed === "" || trimmed === ".") {
+        finalDraft = "";
+      } else {
+        const sanitized = sanitizeNumericDraft(trimmed);
+        if (!sanitized || sanitized === ".") {
+          finalDraft = "";
+        } else {
+          finalDraft = sanitized.startsWith(".")
+            ? `0${sanitized}`
+            : sanitized.endsWith(".")
+              ? sanitized.slice(0, -1)
+              : sanitized;
+        }
+      }
+      setDraft(finalDraft);
+    }
+    if (finalDraft !== (value ?? "")) onSave(finalDraft);
   }
 
   function handleCellClick() {
@@ -1135,6 +1170,7 @@ function GridCell({
       return;
     }
     if (isActuallyEditable) {
+      setDraft(value ?? "");
       setEditing(true);
     }
   }
@@ -1169,8 +1205,12 @@ function GridCell({
         {editing && isActuallyEditable ? (
           <input
             ref={inputRef}
+            inputMode={numericOnly ? "decimal" : undefined}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const nextVal = numericOnly ? sanitizeNumericDraft(e.target.value) : e.target.value;
+              setDraft(nextVal);
+            }}
             onBlur={commit}
             onKeyDown={(e) => {
               if (e.key === "Enter") commit();
@@ -1501,7 +1541,7 @@ function HistoryDrawer({
   onClose: () => void;
 }) {
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 60, display: "flex", justifyContent: "flex-end" }}>
+    <div style={{ position: "fixed", inset: 0, zIndex: 10000, display: "flex", justifyContent: "flex-end" }}>
       <div style={{ position: "absolute", inset: 0, background: "rgba(15,23,42,0.35)" }} onClick={onClose} />
       <div
         style={{
@@ -2158,7 +2198,9 @@ export function PlanningPage() {
 
   const handleSelectBranchFromSearch = (sheetId: string, sheetName: string) => {
     setActiveSheetId(sheetId);
-    setGrid(null);
+    if (sheetId !== activeSheetId) {
+      setGrid(null);
+    }
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("sheet", sheetName);
@@ -2175,7 +2217,9 @@ export function PlanningPage() {
 
   const handleSelectItemFromSearch = (sheetId: string, sheetName: string, itemLabel: string) => {
     setActiveSheetId(sheetId);
-    setGrid(null);
+    if (sheetId !== activeSheetId) {
+      setGrid(null);
+    }
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("sheet", sheetName);
@@ -2486,14 +2530,18 @@ export function PlanningPage() {
       setTabOrganizationFilterId(val);
 
       let targetSheets: PlanningSheet[] = [];
+      let nextOrgId: string | null = null;
       if (!val) {
+        nextOrgId = null;
         setActiveOrganizationId(null);
         targetSheets = sheets;
       } else if (val.startsWith("buyer:")) {
         const buyerId = val.replace("buyer:", "");
+        nextOrgId = null;
         setActiveOrganizationId(null);
         targetSheets = sheets.filter((s) => s.buyer_id === buyerId);
       } else {
+        nextOrgId = val;
         setActiveOrganizationId(val);
         targetSheets = sheets.filter((s) => s.organization_id === val);
       }
@@ -2505,7 +2553,9 @@ export function PlanningPage() {
           ? targetSheets.find((s) => s.id === activeSheetId)!
           : targetSheets[0];
         setActiveSheetId(nextSheet.id);
-        setGrid(null);
+        if (nextSheet.id !== activeSheetId || nextOrgId !== activeOrganizationId) {
+          setGrid(null);
+        }
 
         const next: Record<string, string> = { sheet: nextSheet.name };
         if (val && !val.startsWith("buyer:")) {
@@ -2529,7 +2579,7 @@ export function PlanningPage() {
         setSearchParams(next, { replace: true });
       }
     },
-    [sheets, activeSheetId, organizations.items, setSearchParams]
+    [sheets, activeSheetId, activeOrganizationId, organizations.items, setSearchParams]
   );
 
   useEffect(() => {
@@ -2595,8 +2645,11 @@ export function PlanningPage() {
    * a sheet has grown to hundreds of rows. Loading more rows beyond the
    * first page is a separate, additive action -- see `loadMoreRows` below.
    */
+  const loadGridReqIdRef = useRef(0);
+
   const loadGrid = useCallback(
     async (sheetId: string, organizationIdOverride?: string | null) => {
+      const reqId = ++loadGridReqIdRef.current;
       const organizationId =
         organizationIdOverride !== undefined ? organizationIdOverride : activeOrganizationId;
       const qs = toQueryString({
@@ -2606,7 +2659,7 @@ export function PlanningPage() {
         ...(searchQueryParam ? { search: searchQueryParam } : {}),
       });
       const cacheKey = `${sheetId}:${qs}`;
-      const cached = planningGridCacheRef.current.get(cacheKey) || planningGridCacheRef.current.get(sheetId);
+      const cached = planningGridCacheRef.current.get(cacheKey);
       if (cached) {
         setGrid(cached);
         setLoading(false);
@@ -2616,13 +2669,13 @@ export function PlanningPage() {
       setError(null);
       try {
         const { data } = await apiGet<PlanningGrid>(`/planning/sheets/${sheetId}/grid${qs}`);
+        if (reqId !== loadGridReqIdRef.current) return;
         setGrid(data);
         planningGridCacheRef.current.set(cacheKey, data);
-        planningGridCacheRef.current.set(sheetId, data);
       } catch (err) {
-        if (!cached) setError(err);
+        if (reqId === loadGridReqIdRef.current && !cached) setError(err);
       } finally {
-        setLoading(false);
+        if (reqId === loadGridReqIdRef.current) setLoading(false);
       }
     },
     [activeOrganizationId, searchQueryParam]
@@ -2641,6 +2694,8 @@ export function PlanningPage() {
    */
   const loadMoreRows = useCallback(async () => {
     if (!activeSheetId) return;
+    const reqSheetId = activeSheetId;
+    const reqId = loadGridReqIdRef.current;
     setLoadingMoreRows(true);
     setError(null);
     try {
@@ -2651,17 +2706,18 @@ export function PlanningPage() {
         ...(activeOrganizationId ? { organization_id: activeOrganizationId } : {}),
         ...(searchQueryParam ? { search: searchQueryParam } : {}),
       });
-      const { data } = await apiGet<PlanningGrid>(`/planning/sheets/${activeSheetId}/grid${qs}`);
+      const { data } = await apiGet<PlanningGrid>(`/planning/sheets/${reqSheetId}/grid${qs}`);
+      if (reqId !== loadGridReqIdRef.current) return;
       setGrid((prev) => {
-        if (!prev) return data;
+        if (!prev || prev.sheet.id !== reqSheetId) return prev;
         const existingIds = new Set(prev.rows.map((r) => r.id));
         const newRows = data.rows.filter((r) => !existingIds.has(r.id));
         return { ...prev, rows: [...prev.rows, ...newRows], total_rows: data.total_rows };
       });
     } catch (err) {
-      setError(err);
+      if (reqId === loadGridReqIdRef.current) setError(err);
     } finally {
-      setLoadingMoreRows(false);
+      if (reqId === loadGridReqIdRef.current) setLoadingMoreRows(false);
     }
   }, [activeSheetId, grid, activeOrganizationId, searchQueryParam]);
 
@@ -2882,6 +2938,10 @@ export function PlanningPage() {
                   if (c.column_id === approvalDateColumnId && (c.is_auto_approval_date || !c.value)) {
                     return { ...c, display_value: nextDisplayValue, value: nextDisplayValue, is_auto_approval_date: true };
                   }
+                  const targetCol = prev.columns.find((col) => col.id === c.column_id);
+                  if (targetCol?.source_type === "manual" && c.column_id !== approvalDateColumnId) {
+                    return { ...c, display_value: nextDisplayValue, value: nextDisplayValue };
+                  }
                   return { ...c, display_value: nextDisplayValue };
                 });
                 // Any derived column not yet present as a cell entry (formula
@@ -2928,6 +2988,10 @@ export function PlanningPage() {
               }),
             };
           }
+          case "columns_updated": {
+            if (activeSheetId) void loadGrid(activeSheetId);
+            return prev;
+          }
           default:
             return prev;
         }
@@ -2936,21 +3000,18 @@ export function PlanningPage() {
     [activeSheetId, grid, loadGrid]
   );
 
+  // Keep latest applyLiveEvent in a ref so the WebSocket stays connected across grid/cell updates
+  const applyLiveEventRef = useRef(applyLiveEvent);
+  useEffect(() => {
+    applyLiveEventRef.current = applyLiveEvent;
+  }, [applyLiveEvent]);
+
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     if (!activeSheetId) return;
-    const token = Auth.getAccessToken();
-    if (!token) return;
+    if (!Auth.getAccessToken()) return;
 
-    // Build the WS URL from the same API_BASE the REST client uses, so
-    // this works identically whether the backend is same-origin (dev, via
-    // the Vite proxy -- API_BASE is just "/api/v1", a relative path with
-    // no scheme) or a separate absolute origin (VITE_API_ORIGIN set,
-    // API_BASE already starts with http(s)://). The WebSocket constructor
-    // requires an absolute ws(s):// URL -- a bare relative path throws a
-    // SyntaxError immediately -- so a relative API_BASE is first resolved
-    // against window.location before the scheme swap.
     const absoluteApiBase = new URL(`${API_BASE}/planning/sheets/${activeSheetId}/live`, window.location.href).toString();
     const wsUrl = absoluteApiBase.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
 
@@ -2959,11 +3020,13 @@ export function PlanningPage() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     function connect() {
+      const freshToken = Auth.getAccessToken();
+      if (!freshToken || cancelled) return;
       socket = new WebSocket(wsUrl);
       wsRef.current = socket;
       socket.onopen = () => {
         try {
-          socket.send(JSON.stringify({ action: "auth", token }));
+          socket.send(JSON.stringify({ action: "auth", token: freshToken }));
         } catch {
           socket.close();
         }
@@ -2971,16 +3034,15 @@ export function PlanningPage() {
       socket.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data);
-          applyLiveEvent(parsed);
+          applyLiveEventRef.current(parsed);
         } catch {
           // Ignore malformed events rather than crashing the socket handler.
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         if (cancelled) return;
-        // Reconnect after a short delay (e.g. transient network blip, or
-        // the backend restarting) rather than leaving the tab silently
-        // stuck without live updates until the person manually reloads.
+        // Do not loop infinitely on explicit authorization rejections (4403)
+        if (ev.code === 4403) return;
         retryTimer = setTimeout(connect, 3000);
       };
       socket.onerror = () => {
@@ -2996,12 +3058,6 @@ export function PlanningPage() {
       wsRef.current = null;
       if (socket) {
         if (socket.readyState === WebSocket.CONNECTING) {
-          // Calling close() while still CONNECTING is safe (the socket
-          // never opens) but Chrome/Firefox log a "WebSocket is closed
-          // before the connection is established" console warning for
-          // it -- purely cosmetic, but avoidable: defer the close until
-          // the handshake actually settles (open or error), same as
-          // waiting for a promise to settle before cancelling it.
           const pendingSocket = socket;
           pendingSocket.addEventListener("open", () => pendingSocket.close(), { once: true });
         } else {
@@ -3009,7 +3065,7 @@ export function PlanningPage() {
         }
       }
     };
-  }, [activeSheetId, applyLiveEvent]);
+  }, [activeSheetId]);
 
   useEffect(() => {
     void loadSheets();
@@ -3792,7 +3848,7 @@ export function PlanningPage() {
             const v = (c.value ?? "").trim();
             return v !== "" && v !== "0" && !isNaN(Number(v)) && Number(v) > 0;
           });
-          if (!hasOtherActiveMum && approvalDateCol) {
+          if (isMumCol && isZeroOrBlank && !hasOtherActiveMum && approvalDateCol) {
             updatedCells = updatedCells.map((cell) =>
               cell.column_id === approvalDateCol.id ? { ...cell, value: "", display_value: "" } : cell
             );
@@ -4776,6 +4832,13 @@ export function PlanningPage() {
                               width={effectiveColumnWidth(col)}
                               disabledReason={remarksDisabledReason}
                               onDisabledClick={() => remarksDisabledReason && showToast(remarksDisabledReason, "warning")}
+                              numericOnly={
+                                isPureMumColumn(col.name, mumLabel) ||
+                                (col.data_type === "number" &&
+                                  remarksGroupNum === null &&
+                                  !isTestColumn(col.name) &&
+                                  !isApprovalDateColumn(col.name))
+                              }
                             />
                           );
                         })}

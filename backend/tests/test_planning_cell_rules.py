@@ -753,9 +753,71 @@ async def test_set_cell_value_single_pass_no_n_plus_one_on_many_mum_columns():
     # Derived approval dates & Approval Date column populated in the single pass
     assert "48" in derived["__mum_approval_dates__"]
     assert derived[str(col_approval.id)] == derived["__mum_approval_dates__"]["48"]
-    # Both notifications deferred for background dispatch
+    # Only shipment_requirement_raised is deferred on quantity entry (no duplicate shipment_status_ordered)
     event_keys = {n["event_key"] for n in deferred}
-    assert event_keys == {"shipment_status_ordered", "shipment_requirement_raised"}
+    assert event_keys == {"shipment_requirement_raised"}
+    assert "sheet=Inhyma+Mumbai" in deferred[0]["link"]
+
+
+@pytest.mark.asyncio
+async def test_quantity_column_rejects_non_numeric_and_negative_values() -> None:
+    """Quantity columns across all sheets (Mum/GJ/NUMBER) must reject alphabets, symbols, and negative values."""
+    sheet_id = uuid.uuid4()
+    row_id = uuid.uuid4()
+    col_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+
+    sheet = MagicMock()
+    sheet.id = sheet_id
+    sheet.name = "Inhyma Ahmedabad"
+    sheet.mum_group_label = "GJ"
+
+    row = MagicMock()
+    row.id = row_id
+    row.sheet_id = sheet_id
+    row.label = "Honey Filler Machine"
+
+    col_gj = MagicMock()
+    col_gj.id = col_id
+    col_gj.sheet_id = sheet_id
+    col_gj.name = "GJ 14"
+    col_gj.source_type = PlanningColumnSourceType.MANUAL
+    col_gj.data_type = PlanningColumnDataType.NUMBER
+    col_gj.is_locked = False
+    col_gj.enable_status_color = True
+
+    mock_sheet_repo = AsyncMock()
+    mock_sheet_repo.get_by_id.return_value = sheet
+    mock_row_repo = AsyncMock()
+    mock_row_repo.get_by_id.return_value = row
+    mock_col_repo = AsyncMock()
+    mock_col_repo.get_by_id.return_value = col_gj
+    mock_col_repo.list_for_sheet.return_value = [col_gj]
+    mock_cell_repo = AsyncMock()
+    mock_cell_repo.get_by_row_and_column.return_value = None
+
+    service = PlanningService(
+        sheet_repository=mock_sheet_repo,
+        row_repository=mock_row_repo,
+        column_repository=mock_col_repo,
+        cell_repository=mock_cell_repo,
+        status_tag_repository=AsyncMock(),
+        change_log_repository=AsyncMock(),
+        audit_service=AsyncMock(),
+        column_role_lock_repository=AsyncMock(),
+    )
+
+    for bad_val in ("abc", "cc", "12a", "-5", "1e5", "10+2"):
+        with pytest.raises(BadRequestException, match="Only numbers are allowed"):
+            await service.set_cell_value(
+                sheet_id,
+                row_id,
+                col_id,
+                value=bad_val,
+                user_id=user_id,
+                username="admin",
+                user_permissions=frozenset(["planning.cell.edit"]),
+            )
 
 
 

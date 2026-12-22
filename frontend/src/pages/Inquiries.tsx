@@ -1461,17 +1461,26 @@ function ItemsView({
     return items.find((i) => i.id === selectedItemId) || items[0] || null;
   }, [items, selectedItemId]);
 
-  // Load quotations when selected item changes
+  const quotationsReqIdRef = useRef(0);
+
+  // Reset selectedItemId when switching to a different inquiry consignment
+  useEffect(() => {
+    setSelectedItemId("");
+  }, [inquiryId]);
+
+  // Load quotations when selected item changes (guarded against stale out-of-order responses)
   const loadQuotations = useCallback(async (itemId: string, silent = false) => {
+    const reqId = ++quotationsReqIdRef.current;
     if (!silent) setLoadingQuotes(true);
     try {
       const { data } = await apiGet<Quotation[]>(`/inquiries/items/${itemId}/quotations`);
+      if (reqId !== quotationsReqIdRef.current) return;
       setQuotations(data || []);
     } catch (err) {
       console.warn("Failed to load quotations", err);
-      if (!silent) setQuotations([]);
+      if (reqId === quotationsReqIdRef.current && !silent) setQuotations([]);
     } finally {
-      if (!silent) setLoadingQuotes(false);
+      if (reqId === quotationsReqIdRef.current && !silent) setLoadingQuotes(false);
     }
   }, []);
 
@@ -1479,6 +1488,10 @@ function ItemsView({
     if (selectedItem?.id) {
       void loadQuotations(selectedItem.id);
       setEmailSupplierFilter("all");
+      setComposerTo("");
+      setWechatComposerTo("");
+      setComposerStatus(null);
+      setWechatComposerStatus(null);
     } else {
       setQuotations([]);
     }
@@ -2562,7 +2575,7 @@ function ItemsView({
                           {item.product_name || item.product_name_tally || productNames[item.product_id] || "Product"}
                         </div>
                         <div style={{ fontSize: "12px", color: hasLicense ? "#b91c1c" : "#64748b", marginTop: "2px", fontWeight: hasLicense ? 600 : 400 }}>
-                          #{item.product_code || "PC1093W40"}
+                          {item.product_code ? `#${item.product_code}` : "—"}
                         </div>
                       </div>
                       <span style={{ color: hasLicense ? "#ef4444" : "#94a3b8", fontSize: "14px", fontWeight: 700 }}>→</span>
@@ -3786,7 +3799,7 @@ function ItemsView({
                     {selectedItem.product_name || selectedItem.product_name_tally || productNames[selectedItem.product_id]}
                   </h2>
                   <div style={{ fontSize: "13px", color: "#64748b", marginTop: "3px" }}>
-                    #{selectedItem.product_code || "PC1093W40"}
+                    {selectedItem.product_code ? `#${selectedItem.product_code}` : "—"}
                   </div>
                 </div>
 
@@ -3989,10 +4002,10 @@ function ItemsView({
                       </tr>
                     ) : (
                       filteredQuotations.map((quote) => {
-                        const currSymbol = quote.currency === "USD" ? "$" : quote.currency === "INR" ? "₹" : quote.currency === "EUR" ? "€" : "¥";
-                        const usdAmount = quote.currency === "USD"
-                          ? Number(quote.total_cost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-                          : Number((quote.total_cost / 7.25).toFixed(2)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                        const currCode = (quote.currency || "CNY").toUpperCase();
+                        const currSymbol = currCode === "USD" ? "$" : currCode === "INR" ? "₹" : currCode === "EUR" ? "€" : "¥";
+                        const rateToUsd = currCode === "USD" ? 1 : currCode === "INR" ? 83.5 : currCode === "EUR" ? 0.92 : 7.25;
+                        const usdAmount = Number((Number(quote.total_cost || 0) / rateToUsd).toFixed(2)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
                         const isQuoteApproved = quote.status === "approved";
                         const isActionOpen = activeActionMenuId === quote.id;
 
@@ -4554,7 +4567,7 @@ function AddQuotationDrawer({
   const fetchSuppliers = useCallback(
     async (term: string) => {
       try {
-        let url = `/suppliers?search=${encodeURIComponent(term)}&limit=100&sort_by=company_name&sort_order=asc`;
+        let url = `/suppliers?search=${encodeURIComponent(term)}&page_size=100&sort_by=company_name&sort_order=asc`;
         if (supplierFilterScope === "sub_category" && productMeta?.subCategoryId) {
           url += `&sub_category_id=${productMeta.subCategoryId}`;
         } else if (supplierFilterScope === "category" && productMeta?.categoryId) {
@@ -4644,7 +4657,7 @@ function AddQuotationDrawer({
                   {item.product_name || item.product_name_tally}
                 </div>
                 <div style={{ fontSize: "12px", color: "#64748b" }}>
-                  #{item.product_code || "PC10956df"}
+                  {item.product_code ? `#${item.product_code}` : "—"}
                   {productMeta?.subCategoryName && ` • ${productMeta.subCategoryName}`}
                   {!productMeta?.subCategoryName && productMeta?.categoryName && ` • ${productMeta.categoryName}`}
                 </div>
@@ -4988,7 +5001,7 @@ function RequestQuotationDrawer({
           }
         } else {
           // "all" matching suppliers
-          const { data: sups } = await apiGet<any>("/suppliers?limit=200");
+          const { data: sups } = await apiGet<any>("/suppliers?page_size=200");
           const supList = Array.isArray(sups) ? sups : sups?.data || [];
 
           const matchingSupStubs = supList.filter((s: any) => {
@@ -5041,20 +5054,23 @@ function RequestQuotationDrawer({
     };
   }, [item.product_id, supplierType, selectedSupplierIds]);
 
-  // Auto-generate template text for the draft
+  // Auto-generate template text for the draft (keyed on stable primitive fields so 15s polling never wipes user edits)
+  const itemProductName = item.product_name || item.product_name_tally || "Product";
+  const itemProductCode = item.product_code || "";
+  const itemQuantity = item.quantity;
   useEffect(() => {
     const codeTag = consignmentCode ? `[#${consignmentCode}]` : "";
-    const pName = item.product_name || item.product_name_tally || "Product";
-    const pCode = item.product_code ? ` (#${item.product_code})` : "";
+    const pName = itemProductName;
+    const pCode = itemProductCode ? ` (#${itemProductCode})` : "";
     setCustomSubject(`${codeTag} Request for Quotation: ${pName}${pCode} - Yinglima Procurement Team`);
 
     const pDate = expDate || "Earliest Possible";
     const pNotes = note.trim() ? `\n• General Notes / Specifications: ${note.trim()}` : "";
 
-    const defaultBodyText = `Dear Valued Partner,\n\nWe are from Yinglima Procurement Team. We are requesting your best competitive quotation and delivery lead times for:\n\n• Product: ${pName}${pCode}\n• Target Quantity: ${item.quantity} units\n• Target Delivery Date: ${pDate}${pNotes}\n\nPlease reply directly to this email or WeChat message with:\n1. Unit Price (CNY / USD / INR / EUR)\n2. Earliest Production / Delivery Lead Time\n3. Payment Terms & Price Terms (Ex-Factory / FOB, Deposit %)\n\nYou can reply directly to this message or attach your official quotation PDF / sheet.\n\nBest regards,\nYinglima Procurement Team\nYinglima Packaging Machinery Co., Ltd.`;
+    const defaultBodyText = `Dear Valued Partner,\n\nWe are from Yinglima Procurement Team. We are requesting your best competitive quotation and delivery lead times for:\n\n• Product: ${pName}${pCode}\n• Target Quantity: ${itemQuantity} units\n• Target Delivery Date: ${pDate}${pNotes}\n\nPlease reply directly to this email or WeChat message with:\n1. Unit Price (CNY / USD / INR / EUR)\n2. Earliest Production / Delivery Lead Time\n3. Payment Terms & Price Terms (Ex-Factory / FOB, Deposit %)\n\nYou can reply directly to this message or attach your official quotation PDF / sheet.\n\nBest regards,\nYinglima Procurement Team\nYinglima Packaging Machinery Co., Ltd.`;
 
     setCustomBody(defaultBodyText);
-  }, [consignmentCode, item, expDate, note]);
+  }, [consignmentCode, item.id, itemProductName, itemProductCode, itemQuantity, expDate, note]);
 
   const handleViewLastPurchase = async () => {
     if (!item.product_id) {
@@ -5105,7 +5121,15 @@ function RequestQuotationDrawer({
       .filter(Boolean);
 
     if (sendMode === "draft") {
-      if ((channelMode === "email" || channelMode === "all") && recipientList.length === 0 && wechatList.length === 0) {
+      if (channelMode === "email" && recipientList.length === 0) {
+        alert("Please provide at least one valid recipient supplier email in the draft fields.");
+        return;
+      }
+      if (channelMode === "wechat" && wechatList.length === 0) {
+        alert("Please provide at least one recipient WeChat number / User ID in the draft fields.");
+        return;
+      }
+      if (channelMode === "all" && recipientList.length === 0 && wechatList.length === 0) {
         alert("Please provide at least one valid recipient supplier email or WeChat number in the draft fields.");
         return;
       }
@@ -5241,7 +5265,7 @@ function RequestQuotationDrawer({
                     {item.product_name || item.product_name_tally || "Product"}
                   </div>
                   <div style={{ fontSize: "12px", color: "#64748b", marginTop: "2px" }}>
-                    #{item.product_code || "PC10956df"}
+                    {item.product_code ? `#${item.product_code}` : "—"}
                     {productMeta?.subCategoryName && ` • ${productMeta.subCategoryName}`}
                     {!productMeta?.subCategoryName && productMeta?.categoryName && ` • ${productMeta.categoryName}`}
                   </div>
@@ -5838,7 +5862,7 @@ function BulkRequestQuotationDrawer({
             })
           );
 
-          const { data: sups } = await apiGet<any>("/suppliers?limit=200");
+          const { data: sups } = await apiGet<any>("/suppliers?page_size=200");
           const supList = Array.isArray(sups) ? sups : sups?.data || [];
           
           // Filter suppliers whose category or subcategory links overlap with the products
@@ -5895,7 +5919,8 @@ function BulkRequestQuotationDrawer({
     };
   }, [supplierType, selectedSupplierIds, selectedItemIds, items]);
 
-  // Auto-generate template text for the draft
+  // Auto-generate template text for the draft (keyed on stable IDs so 15s polling never wipes user edits)
+  const selectedIdsKey = selectedItemIds.join(",");
   useEffect(() => {
     const codeTag = consignmentCode ? `[#${consignmentCode}]` : "";
     setCustomSubject(`${codeTag} Request for Quotation (${selectedItemIds.length} Items) - Yinglima Procurement Team`);
@@ -5913,7 +5938,8 @@ function BulkRequestQuotationDrawer({
     const defaultBodyText = `Dear Valued Partner,\n\nWe are from Yinglima Procurement Team. We are requesting your best competitive quotation and delivery lead times for the following ${selectedItems.length} items:\n\n${itemsLines}\n\n${note.trim() ? `General Notes / Requirements:\n${note.trim()}\n\n` : ""}Please reply directly to this email or WeChat with:\n1. Unit Price for each product (CNY / USD / INR / EUR)\n2. Earliest Production / Delivery Lead Time\n3. Payment Terms & Price Terms (Ex-Factory / FOB, Deposit %)\n\nYou can reply directly to this message or attach your official quotation PDF / sheet.\n\nBest regards,\nYinglima Procurement Team\nYinglima Packaging Machinery Co., Ltd.`;
 
     setCustomBody(defaultBodyText);
-  }, [consignmentCode, selectedItemIds, items, expDate, note]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [consignmentCode, selectedIdsKey, expDate, note]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -5937,7 +5963,15 @@ function BulkRequestQuotationDrawer({
       .filter(Boolean);
 
     if (sendMode === "draft") {
-      if ((channelMode === "email" || channelMode === "all") && recipientList.length === 0 && wechatList.length === 0) {
+      if (channelMode === "email" && recipientList.length === 0) {
+        alert("Please provide at least one valid recipient supplier email in the draft fields.");
+        return;
+      }
+      if (channelMode === "wechat" && wechatList.length === 0) {
+        alert("Please provide at least one recipient WeChat number / User ID in the draft fields.");
+        return;
+      }
+      if (channelMode === "all" && recipientList.length === 0 && wechatList.length === 0) {
         alert("Please provide at least one valid recipient supplier email or WeChat number in the draft fields.");
         return;
       }
@@ -7431,7 +7465,7 @@ function QuickInquiryDrawer({
     (async () => {
       try {
         const [compRes, uomRes] = await Promise.all([
-          apiGet<any>("/buyers?page_size=200&status=active"),
+          apiGet<any>("/buyers?page_size=200&is_active=true"),
           apiGet<any[]>("/masters/uom"),
         ]);
         const buyersList = Array.isArray(compRes.data) ? compRes.data : compRes.data?.data || [];
@@ -7487,6 +7521,18 @@ function QuickInquiryDrawer({
 
   useEffect(() => {
     if (!selectedBuyerId || !selectedCodeId || selectedCodeId === "__NEW__") {
+      setItems([
+        {
+          id: `row_${Date.now()}_1`,
+          product_id: "",
+          product_name: "",
+          uom_name: "",
+          quantity: "",
+          brand_preference: "",
+          product_specs_remarks: "",
+          requires_license: false,
+        },
+      ]);
       return;
     }
     (async () => {

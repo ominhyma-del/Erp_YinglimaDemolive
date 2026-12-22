@@ -94,7 +94,7 @@ async def list_notification_rules(
 ) -> dict[str, Any]:
     """List all available notification rules and their mapped roles/users."""
     rules = await NotificationService.get_rules(db)
-    if db.dirty:
+    if db.dirty or db.info.pop("_notification_rules_pruned", False):
         await db.commit()
     data = [NotificationRuleRead.model_validate(r).model_dump(mode="json") for r in rules]
     return build_success_response(data=data, request_id=_req_id(request))

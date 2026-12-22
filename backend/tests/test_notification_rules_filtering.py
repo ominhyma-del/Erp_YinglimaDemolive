@@ -180,6 +180,7 @@ async def test_get_rules_auto_prunes_unknown_and_deleted_ids() -> None:
     )
 
     db = AsyncMock()
+    db.info = {}
     db.execute.side_effect = [
         _scalar_result([rule]),
         _scalar_result([active_role_id]),
@@ -190,4 +191,43 @@ async def test_get_rules_auto_prunes_unknown_and_deleted_ids() -> None:
     assert len(rules) == 1
     assert rules[0].role_ids == [str(active_role_id)]
     assert rules[0].user_ids == [str(active_user_id), str(inactive_user_id)]
+    assert db.info.get("_notification_rules_pruned") is True
     db.flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_event_truncates_oversized_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """dispatch_event must clamp oversized title/type/link fields so DB VARCHAR limits never fail."""
+    recipient_id = uuid.uuid4()
+    long_event_key = "x" * 80
+    rule = NotificationRule(
+        id=uuid.uuid4(),
+        event_key=long_event_key,
+        title="Long Event",
+        module="m" * 70,
+        role_ids=[],
+        user_ids=[str(recipient_id)],
+        is_active=True,
+    )
+    monkeypatch.setattr(NotificationService, "get_rule_by_key", AsyncMock(return_value=rule))
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute.side_effect = [_scalar_result([recipient_id])]
+
+    recipients = await NotificationService.dispatch_event(
+        db,
+        event_key=long_event_key,
+        title="T" * 400,
+        message="Body text",
+        link="/planning?" + ("a" * 300),
+    )
+
+    assert recipients == [recipient_id]
+    notif = db.add.call_args.args[0]
+    assert isinstance(notif, Notification)
+    assert len(notif.type) == 50
+    assert len(notif.module or "") == 50
+    assert len(notif.title) == 255
+    assert notif.title.endswith("...")
+    assert notif.link is None

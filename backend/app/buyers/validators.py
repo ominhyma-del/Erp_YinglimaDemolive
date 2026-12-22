@@ -28,13 +28,16 @@ def validate_phone_number(value: str | None, *, field_label: str) -> str | None:
     """
     if value is None or not value.strip():
         return None
-    digit_count = len(_DIGITS_ONLY.sub("", value))
+    cleaned = value.strip()
+    if cleaned.startswith("'+"):
+        cleaned = cleaned[1:].strip()
+    digit_count = len(_DIGITS_ONLY.sub("", cleaned))
     if digit_count < PHONE_MIN_DIGITS or digit_count > PHONE_MAX_DIGITS:
         raise BadRequestException(
             f"{field_label} must have between {PHONE_MIN_DIGITS} and {PHONE_MAX_DIGITS} digits "
             f"(including country code); got {digit_count}."
         )
-    return value.strip()
+    return cleaned
 
 
 def validate_email_format(value: str) -> str:
@@ -69,6 +72,8 @@ def validate_buyer_row(raw_row: dict[str, Any], row_number: int) -> dict[str, An
 
     if not company_name:
         raise BadRequestException(f"Row {row_number}: 'Company Name' is required.")
+    if len(company_name) > 255:
+        raise BadRequestException(f"Row {row_number}: 'Company Name' exceeds maximum length of 255 characters.")
     if not country_raw:
         raise BadRequestException(f"Row {row_number}: 'Country' is required.")
 
@@ -86,31 +91,49 @@ def validate_buyer_row(raw_row: dict[str, Any], row_number: int) -> dict[str, An
     currently_buying_from = _get_field(raw_row, "Currently Buying From", "currently_buying_from")
     overall_remarks = _get_field(raw_row, "Overall Remarks", "overall_remarks")
 
+    if salutation and len(salutation) > 10:
+        raise BadRequestException(f"Row {row_number}: 'Contact Salutation' exceeds maximum length of 10 characters.")
+    if tax_id and len(tax_id) > 100:
+        raise BadRequestException(f"Row {row_number}: 'Tax ID / GST Number' exceeds maximum length of 100 characters.")
+    for fld_label, fld_val in (
+        ("City", city),
+        ("Contact Person Name", contact_name),
+        ("Designation", designation),
+    ):
+        if fld_val and len(fld_val) > 150:
+            raise BadRequestException(f"Row {row_number}: '{fld_label}' exceeds maximum length of 150 characters.")
+
     grade_raw = _get_field(raw_row, "Buyer Grade", "Grade", "buyer_grade").upper()
     if grade_raw.startswith("GRADE "):
         grade_raw = grade_raw.replace("GRADE ", "").strip()
     grade = None
-    if grade_raw:
+    if grade_raw and grade_raw not in ("SELECT", "-- SELECT --", "-- SELECT GRADE --"):
         try:
             grade = BuyerGrade(grade_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Buyer Grade '{grade_raw}'. Allowed values: A, B, C."
+            ) from exc
 
     status_raw = _get_field(raw_row, "Current Status", "current_status").lower()
     current_status = None
-    if status_raw:
+    if status_raw and status_raw not in ("select", "-- select --", "-- select status --"):
         try:
             current_status = BuyerCurrentStatus(status_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Current Status '{status_raw}'. Allowed values: New, Existing."
+            ) from exc
 
     potential_raw = _get_field(raw_row, "Potential", "potential").lower()
     potential = None
-    if potential_raw:
+    if potential_raw and potential_raw not in ("select", "-- select --", "-- select potential --"):
         try:
             potential = BuyerPotential(potential_raw)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise BadRequestException(
+                f"Row {row_number}: Invalid Potential '{potential_raw}'. Allowed values: Yes, No."
+            ) from exc
 
     potential_reason = _get_field(raw_row, "Potential Reason", "potential_reason")
 
@@ -142,12 +165,27 @@ def validate_buyer_row(raw_row: dict[str, Any], row_number: int) -> dict[str, An
         whatsapp_number_2_raw, field_label=f"Row {row_number}: WhatsApp Number 2"
     ) if whatsapp_number_2_raw else None
 
+    for phone_label, phone_val in (
+        ("Calling Number", calling_number),
+        ("WhatsApp Number", whatsapp_number),
+        ("Calling Number 2", calling_number_2),
+        ("WhatsApp Number 2", whatsapp_number_2),
+    ):
+        if phone_val and len(phone_val) > 20:
+            raise BadRequestException(f"Row {row_number}: '{phone_label}' exceeds maximum length of 20 characters.")
+    if contact_person_2 and len(contact_person_2) > 150:
+        raise BadRequestException(f"Row {row_number}: 'Contact Person 2' exceeds maximum length of 150 characters.")
+    if designation_2 and len(designation_2) > 150:
+        raise BadRequestException(f"Row {row_number}: 'Designation 2' exceeds maximum length of 150 characters.")
+
     emails_raw = _get_field(raw_row, "Emails", "Email", "email", "emails")
     emails = []
     if emails_raw:
         for em in emails_raw.split(","):
             em_clean = em.strip()
             if em_clean:
+                if len(em_clean) > 255:
+                    raise BadRequestException(f"Row {row_number}: Email '{em_clean[:30]}...' exceeds maximum length of 255 characters.")
                 emails.append(validate_email_format(em_clean))
 
     category_names_raw = _get_field(raw_row, "Product Categories", "Category", "Categories", "category_names")

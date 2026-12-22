@@ -76,12 +76,16 @@ export default function PublicSupplierQuotePage() {
     }
 
     let isMounted = true;
-    const apiUrl = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+    const envOrigin = (import.meta.env.VITE_API_ORIGIN || "").trim().replace(/\/+$/, "");
+    const apiUrl = envOrigin ? `${envOrigin}/api/v1` : (import.meta.env.VITE_API_BASE_URL || "/api/v1");
 
     fetch(`${apiUrl}/public/rfq/${token}`)
       .then((res) => {
         if (!res.ok) {
-          throw new Error(res.status === 410 ? "This RFQ link has expired." : "RFQ link not found or invalid.");
+          if (res.status === 410) throw new Error("This RFQ link has expired.");
+          if (res.status === 403) throw new Error("This RFQ link is not authorized for your supplier account.");
+          if (res.status === 429) throw new Error("Too many requests. Please wait a moment and refresh.");
+          throw new Error("RFQ link not found or invalid.");
         }
         return res.json();
       })
@@ -120,7 +124,8 @@ export default function PublicSupplierQuotePage() {
     }
 
     setSubmitting(true);
-    const apiUrl = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+    const envOrigin = (import.meta.env.VITE_API_ORIGIN || "").trim().replace(/\/+$/, "");
+    const apiUrl = envOrigin ? `${envOrigin}/api/v1` : (import.meta.env.VITE_API_BASE_URL || "/api/v1");
 
     try {
       const res = await fetch(`${apiUrl}/public/rfq/${token}/submit`, {
@@ -136,12 +141,17 @@ export default function PublicSupplierQuotePage() {
         }),
       });
 
-      const json = await res.json();
+      let json: any = null;
+      try {
+        json = await res.json();
+      } catch {
+        json = null;
+      }
       if (!res.ok) {
-        throw new Error(json.message || json.detail || "Failed to submit quotation.");
+        throw new Error(json?.message || json?.detail || `Failed to submit quotation (HTTP ${res.status}).`);
       }
 
-      setSubmittedData(json.data);
+      setSubmittedData(json?.data ?? null);
     } catch (err: any) {
       alert(err.message || "Failed to submit quotation. Please try again.");
     } finally {

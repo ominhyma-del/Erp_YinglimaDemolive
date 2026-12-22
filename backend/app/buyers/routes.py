@@ -331,6 +331,26 @@ async def list_buyers(
     return build_success_response(data=data, request_id=request.state.request_id, meta=meta)
 
 
+@router.get("/check-duplicate", summary="Real-time 3-way duplicate check for Buyer form")
+async def check_buyer_duplicate(
+    request: Request,
+    company_name: str | None = Query(None),
+    calling_number: str | None = Query(None),
+    whatsapp_number: str | None = Query(None),
+    exclude_id: uuid.UUID | None = Query(None),
+    service: BuyerService = Depends(get_buyer_service),
+    _current_user: CurrentUser = Depends(require_any_permission("buyer.view", "buyer.create", "buyer.update")),
+) -> dict:
+    """Check whether company_name, calling_number, or whatsapp_number collides with another buyer."""
+    result = await service.check_duplicate(
+        company_name=company_name,
+        calling_number=calling_number,
+        whatsapp_number=whatsapp_number,
+        exclude_id=exclude_id,
+    )
+    return build_success_response(data=result, request_id=request.state.request_id)
+
+
 @router.get("/export", summary="Export buyers to CSV/Excel")
 async def export_buyers(
     request: Request,
@@ -370,9 +390,18 @@ async def import_buyers(
     service: BuyerService = Depends(get_buyer_service),
     current_user: CurrentUser = Depends(require_permission("buyer.import")),
     audit_service: AuditService = Depends(get_audit_service),
+    db: AsyncSession = Depends(get_db_session),
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Import buyers from an uploaded CSV/XLSX file, validating every row with 3-way duplicate detection."""
-    raw_bytes = await file.read()
+    from app.masters.import_export import MAX_IMPORT_BYTES
+
+    raw_bytes = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Import file exceeds maximum allowed size of {MAX_IMPORT_BYTES // (1024 * 1024)} MB.",
+        )
     summary = await service.import_file(
         file.filename or "import.csv", raw_bytes, update_existing=update_existing, created_by_id=current_user.id
     )
@@ -385,6 +414,16 @@ async def import_buyers(
         description=f"Imported buyers: {summary.created} created, {summary.updated} updated, {summary.failed} failed, {summary.duplicate_count} duplicates.",
         new_values=summary.as_dict(),
     )
+    if summary.created > 0 or summary.updated > 0:
+        await _publish_buyer_event(
+            db=db,
+            dispatcher=dispatcher,
+            event_type="buyer.updated",
+            buyer_id="bulk",
+            version=None,
+            user_id=current_user.id,
+            changes={"imported_created": summary.created, "imported_updated": summary.updated},
+        )
     return build_success_response(data=summary.as_dict(), request_id=request.state.request_id)
 
 
@@ -413,7 +452,23 @@ async def update_buyer(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Update an existing buyer profile."""
-    buyer = await service.update(buyer_id, **payload.model_dump(exclude_unset=True))
+    patch_data = payload.model_dump(exclude_unset=True)
+    # Enforce granular field-level RBAC whenever those fields are actually being changed
+    restricted_field_perms = (
+        ("current_status", "buyer.currentstatus"),
+        ("potential", "buyer.potential"),
+        ("buyer_grade", "buyer.clientgrade"),
+    )
+    if any(fld in patch_data for fld, _ in restricted_field_perms):
+        existing_buyer = await service.get_by_id_or_raise(buyer_id)
+        for fld, perm in restricted_field_perms:
+            if fld in patch_data and perm not in current_user.permissions:
+                cur_val = getattr(existing_buyer, fld, None)
+                if patch_data[fld] != cur_val:
+                    from app.core.exceptions import ForbiddenException
+                    raise ForbiddenException(f"This action requires the '{perm}' permission to modify '{fld}'.")
+
+    buyer = await service.update(buyer_id, **patch_data)
     data = await _to_buyer_read(service, buyer)
     changes = payload.model_dump(exclude_unset=True, exclude={"version"}, mode="json")
     await _record_action(
@@ -473,6 +528,18 @@ async def update_buyer_current_status(
         description=f"Updated current status for buyer {buyer.company_name!r}.",
         new_values=payload.model_dump(mode="json"),
     )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.updated",
+        buyer_id=buyer.id,
+        user_id=current_user.id,
+        payload={
+            "buyer_id": str(buyer.id),
+            "company_name": buyer.company_name,
+            "status": buyer.current_status.value if buyer.current_status else None,
+            "version": getattr(buyer, "version", 1),
+        },
+    )
     await _publish_buyer_event(
         db=db,
         dispatcher=dispatcher,
@@ -507,6 +574,18 @@ async def update_buyer_grade(
         entity_id=buyer.id,
         description=f"Updated grade for buyer {buyer.company_name!r}.",
         new_values=payload.model_dump(mode="json"),
+    )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.updated",
+        buyer_id=buyer.id,
+        user_id=current_user.id,
+        payload={
+            "buyer_id": str(buyer.id),
+            "company_name": buyer.company_name,
+            "status": buyer.current_status.value if buyer.current_status else None,
+            "version": getattr(buyer, "version", 1),
+        },
     )
     await _publish_buyer_event(
         db=db,
@@ -543,6 +622,18 @@ async def update_buyer_potential(
         description=f"Updated potential for buyer {buyer.company_name!r}.",
         new_values=payload.model_dump(mode="json"),
     )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.updated",
+        buyer_id=buyer.id,
+        user_id=current_user.id,
+        payload={
+            "buyer_id": str(buyer.id),
+            "company_name": buyer.company_name,
+            "status": buyer.current_status.value if buyer.current_status else None,
+            "version": getattr(buyer, "version", 1),
+        },
+    )
     await _publish_buyer_event(
         db=db,
         dispatcher=dispatcher,
@@ -575,6 +666,18 @@ async def activate_buyer(
         actor=current_user,
         entity_id=buyer.id,
         description=f"Activated buyer {buyer.company_name!r}.",
+    )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.updated",
+        buyer_id=buyer.id,
+        user_id=current_user.id,
+        payload={
+            "buyer_id": str(buyer.id),
+            "company_name": buyer.company_name,
+            "is_active": True,
+            "version": getattr(buyer, "version", 1),
+        },
     )
     await _publish_buyer_event(
         db=db,
@@ -615,6 +718,18 @@ async def deactivate_buyer(
         entity_id=buyer.id,
         description=f"Deactivated buyer {buyer.company_name!r}.",
     )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.updated",
+        buyer_id=buyer.id,
+        user_id=current_user.id,
+        payload={
+            "buyer_id": str(buyer.id),
+            "company_name": buyer.company_name,
+            "is_active": False,
+            "version": getattr(buyer, "version", 1),
+        },
+    )
     await _publish_buyer_event(
         db=db,
         dispatcher=dispatcher,
@@ -652,6 +767,13 @@ async def delete_buyer(
         actor=current_user,
         entity_id=buyer_id,
         description="Deleted buyer.",
+    )
+    await _publish_buyer_integration_event(
+        db=db,
+        event_type="buyer.deleted",
+        buyer_id=buyer_id,
+        user_id=current_user.id,
+        payload={"buyer_id": str(buyer_id), "deleted": True},
     )
     await _publish_buyer_event(
         db=db,
@@ -719,7 +841,7 @@ async def update_buyer_contact(
     audit_service: AuditService = Depends(get_audit_service),
 ) -> dict:
     """Update an existing contact person."""
-    contact = await service.update_contact(buyer_id, contact_id, **payload.model_dump())
+    contact = await service.update_contact(buyer_id, contact_id, **payload.model_dump(exclude_unset=True))
     data = BuyerContactRead.model_validate(contact).model_dump(mode="json")
     await _record_action(
         audit_service=audit_service,

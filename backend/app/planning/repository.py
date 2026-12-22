@@ -192,6 +192,12 @@ class PlanningRowRepository(BaseRepository[PlanningRow]):
     async def _all_product_ids_for_organization(
         self, organization_id: uuid.UUID | None, *, branch_id: str | None = None
     ) -> list[uuid.UUID]:
+        cache: dict[tuple[uuid.UUID | None, str | None], list[uuid.UUID]] | None = getattr(
+            self, "_org_product_ids_cache", None
+        )
+        cache_key = (organization_id, branch_id)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
         """
         Return every live Product Master ID, ordered by Sub Category (so
         products cluster together by sub-category, in sub-category name
@@ -237,20 +243,26 @@ class PlanningRowRepository(BaseRepository[PlanningRow]):
         result = await self.session.execute(stmt)
         rows = result.all()
         if organization_id is None:
-            return [row[0] for row in rows]
-        org_str = str(organization_id)
-        matching = [
-            (product_id, branch_ids)
-            for product_id, organization_ids, branch_ids in rows
-            if organization_ids and org_str in [str(x) for x in organization_ids]
-        ]
-        if branch_id is None:
-            return [product_id for product_id, _ in matching]
-        return [
-            product_id
-            for product_id, branch_ids in matching
-            if branch_ids and branch_id in [str(x) for x in branch_ids]
-        ]
+            resolved = [row[0] for row in rows]
+        else:
+            org_str = str(organization_id)
+            matching = [
+                (product_id, branch_ids)
+                for product_id, organization_ids, branch_ids in rows
+                if organization_ids and org_str in [str(x) for x in organization_ids]
+            ]
+            if branch_id is None:
+                resolved = [product_id for product_id, _ in matching]
+            else:
+                resolved = [
+                    product_id
+                    for product_id, branch_ids in matching
+                    if branch_ids and branch_id in [str(x) for x in branch_ids]
+                ]
+        if not hasattr(self, "_org_product_ids_cache"):
+            self._org_product_ids_cache = {}
+        self._org_product_ids_cache[cache_key] = resolved
+        return resolved
 
     def _apply_search_column_filters(
         self, stmt, sheet_id: uuid.UUID, search_column_filters: list["ColumnSearchFilter"] | None

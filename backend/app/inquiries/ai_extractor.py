@@ -290,8 +290,16 @@ async def extract_supplier_quotation(
     if not res_data:
         raise RuntimeError("OpenAI returned no response data.")
 
-    content_str = res_data["choices"][0]["message"]["content"]
-    parsed_dict = json.loads(content_str)
+    choices = res_data.get("choices") or []
+    content_str = (choices[0].get("message") or {}).get("content") if choices else None
+    if not content_str or not isinstance(content_str, str):
+        raise RuntimeError("OpenAI returned empty message content or refusal.")
+    try:
+        parsed_dict = json.loads(content_str)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"OpenAI returned invalid JSON: {exc}") from exc
+    if not isinstance(parsed_dict, dict):
+        raise RuntimeError("OpenAI returned non-object JSON payload.")
     parsed_dict["provider_used"] = f"openai-{model_name}"
 
     # Normalize single vs multi-item fallback

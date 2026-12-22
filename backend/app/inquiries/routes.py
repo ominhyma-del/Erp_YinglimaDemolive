@@ -350,6 +350,10 @@ async def create_item(
     requires a license/certificate, the item is flagged so the list can
     highlight it in red (document's rules -- see the service docstring).
     """
+    if payload.status == InquiryItemStatus.APPROVED and "inquiry.approve" not in current_user.permissions:
+        from app.core.exceptions import ForbiddenException
+        raise ForbiddenException("This action requires the 'inquiry.approve' permission to create pre-approved items.")
+
     item = await service.add_item(
         buyer_id=payload.buyer_id,
         consignment_code_id=payload.consignment_code_id,
@@ -359,6 +363,7 @@ async def create_item(
         product_specs_remarks=payload.product_specs_remarks,
         status=payload.status,
         user_id=current_user.id,
+        branch_id=getattr(payload, "branch_id", None),
     )
     data = InquiryItemRead.model_validate(item).model_dump(mode="json")
     await _record_action(
@@ -380,7 +385,8 @@ async def create_item(
     )
     try:
         from app.notifications.service import NotificationService
-        p_name = item.product.product_name if getattr(item, "product", None) else "Product"
+        prod_obj = await service.product_repository.get_by_id(item.product_id) if item.product_id else None
+        p_name = (prod_obj.product_name_tally or prod_obj.product_name) if prod_obj else "Product"
         await NotificationService.dispatch_event(
             db,
             event_key="inquiry_created",
@@ -404,22 +410,51 @@ async def create_items_bulk(
     db: AsyncSession = Depends(get_db_session),
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
+    if any(i.status == InquiryItemStatus.APPROVED for i in payload.items) and "inquiry.approve" not in current_user.permissions:
+        from app.core.exceptions import ForbiddenException
+        raise ForbiddenException("This action requires the 'inquiry.approve' permission to create pre-approved items.")
+
     items_raw = [item.model_dump(mode="json") for item in payload.items]
     items = await service.add_items_bulk(
         buyer_id=payload.buyer_id,
         consignment_code_id=payload.consignment_code_id,
         items_payload=items_raw,
         user_id=current_user.id,
+        branch_id=getattr(payload, "branch_id", None),
     )
     data = [InquiryItemRead.model_validate(i).model_dump(mode="json") for i in items]
+    target_entity_id = items[0].inquiry_id if items else payload.consignment_code_id
+    await _record_action(
+        audit_service=audit_service,
+        request=request,
+        action=AuditAction.CREATE,
+        actor=current_user,
+        entity_id=target_entity_id,
+        description=f"Added {len(items)} inquiry items in bulk.",
+        new_values={"count": len(items)},
+    )
     await _publish_inquiry_event(
         db=db,
         dispatcher=dispatcher,
         event_type="inquiry.created",
-        entity_id=payload.consignment_code_id,
+        entity_id=target_entity_id,
         user_id=current_user.id,
         changes={"count": len(items)},
     )
+    if items:
+        try:
+            from app.notifications.service import NotificationService
+            actor_name = current_user.display_name or current_user.full_name or current_user.username
+            await NotificationService.dispatch_event(
+                db,
+                event_key="inquiry_created",
+                title=f"📩 New Inquiry Items: {len(items)} item(s) added",
+                message=f"{actor_name} added {len(items)} inquiry item(s) in bulk.",
+                link="/inquiries",
+                sender_id=current_user.id,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to dispatch bulk inquiry_created notification: {e}")
     return build_success_response(data=data, request_id=request.state.request_id, message=f"Added {len(items)} inquiry items.")
 
 
@@ -526,11 +561,14 @@ async def import_inquiry_items(
     Assigns UOM automatically and flags any products requiring licenses.
     """
     raw_bytes = await file.read()
+    if len(raw_bytes) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Import file exceeds 20 MB limit.")
     summary = await service.import_items(
         inquiry_id=inquiry_id,
         filename=file.filename or "import.csv",
         raw_bytes=raw_bytes,
         user_id=current_user.id,
+        allow_approve=("inquiry.approve" in current_user.permissions),
     )
     await _record_action(
         audit_service=audit_service,
@@ -549,6 +587,20 @@ async def import_inquiry_items(
         user_id=current_user.id,
         changes={"imported_created": summary.created, "imported_failed": summary.failed},
     )
+    if summary.created > 0:
+        try:
+            from app.notifications.service import NotificationService
+            actor_name = current_user.display_name or current_user.full_name or current_user.username
+            await NotificationService.dispatch_event(
+                db,
+                event_key="inquiry_created",
+                title=f"📩 Inquiry Items Imported: {summary.created} item(s)",
+                message=f"{actor_name} imported {summary.created} inquiry item(s) from '{file.filename or 'file'}'.",
+                link="/inquiries",
+                sender_id=current_user.id,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to dispatch import inquiry_created notification: {e}")
     return build_success_response(
         data=summary.as_dict(),
         request_id=request.state.request_id,
@@ -569,7 +621,7 @@ async def update_item(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Document (Process Flow): "editable in quantity ... (but weight, CBM etc will not be editable)"."""
-    item = await service.update_item(inquiry_id, item_id, **payload.model_dump())
+    item = await service.update_item(inquiry_id, item_id, **payload.model_dump(exclude_unset=True))
     data = InquiryItemRead.model_validate(item).model_dump(mode="json")
     await _record_action(
         audit_service=audit_service,
@@ -1040,11 +1092,21 @@ async def create_item_rfq(
         if prod and prod.category_id:
             conditions.append(Supplier.category_links.any(SupplierCategoryLink.category_id == prod.category_id))
         if conditions:
-            suppliers_res = (await db.execute(select(Supplier).where(Supplier.is_active == True, or_(*conditions)))).scalars().all()
+            suppliers_res = (
+                await db.execute(select(Supplier).where(Supplier.is_active == True, Supplier.deleted_at.is_(None), or_(*conditions)))
+            ).scalars().all()
         else:
-            suppliers_res = (await db.execute(select(Supplier).where(Supplier.is_active == True))).scalars().all()
+            suppliers_res = (
+                await db.execute(select(Supplier).where(Supplier.is_active == True, Supplier.deleted_at.is_(None)))
+            ).scalars().all()
+        # Persist resolved supplier IDs on the RFQ so public /quote/{token} verification succeeds
+        if suppliers_res:
+            rfq.supplier_ids = [str(s.id) for s in suppliers_res]
+            await db.flush()
     elif supplier_uuids:
-        suppliers_res = (await db.execute(select(Supplier).where(Supplier.id.in_(supplier_uuids)))).scalars().all()
+        suppliers_res = (
+            await db.execute(select(Supplier).where(Supplier.id.in_(supplier_uuids), Supplier.deleted_at.is_(None)))
+        ).scalars().all()
     else:
         suppliers_res = []
 
@@ -1219,7 +1281,7 @@ async def create_bulk_rfqs(
     
     # 1. Fetch Inquiry and Items
     inquiry = await db.get(Inquiry, inquiry_id)
-    if not inquiry:
+    if not inquiry or inquiry.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inquiry consignment not found")
 
     code_res = await db.get(ConsignmentCode, inquiry.consignment_code_id) if inquiry.consignment_code_id else None
@@ -1293,15 +1355,26 @@ async def create_bulk_rfqs(
         if category_ids:
             conditions.append(Supplier.category_links.any(SupplierCategoryLink.category_id.in_(category_ids)))
         
-        base_query = select(Supplier).options(selectinload(Supplier.emails)).where(Supplier.is_active == True)
+        base_query = select(Supplier).options(selectinload(Supplier.emails)).where(
+            Supplier.is_active == True,
+            Supplier.deleted_at.is_(None),
+        )
         if conditions:
             suppliers_res = (await db.execute(base_query.where(or_(*conditions)))).scalars().all()
         else:
             suppliers_res = (await db.execute(base_query)).scalars().all()
+        if suppliers_res:
+            resolved_ids = [str(s.id) for s in suppliers_res]
+            for rfq_rec in rfq_records:
+                rfq_rec.supplier_ids = resolved_ids
+            await db.commit()
     elif supplier_uuids:
         suppliers_res = (
             await db.execute(
-                select(Supplier).options(selectinload(Supplier.emails)).where(Supplier.id.in_(supplier_uuids))
+                select(Supplier).options(selectinload(Supplier.emails)).where(
+                    Supplier.id.in_(supplier_uuids),
+                    Supplier.deleted_at.is_(None),
+                )
             )
         ).scalars().all()
     else:
@@ -1685,19 +1758,23 @@ async def inbound_quotation_webhook(
     # Match supplier
     supplier: Supplier | None = None
     s_email_res = await session.execute(
-        select(SupplierEmail).where(SupplierEmail.email.ilike(payload.sender))
+        select(SupplierEmail).where(SupplierEmail.email.ilike(payload.sender)).limit(1)
     )
-    s_email = s_email_res.scalar_one_or_none()
+    s_email = s_email_res.scalars().first()
     if s_email:
         supplier = await session.get(Supplier, s_email.supplier_id)
+        if supplier and supplier.deleted_at is not None:
+            supplier = None
 
     if not supplier:
         s_contact_res = await session.execute(
-            select(SupplierContact).where(SupplierContact.email.ilike(payload.sender))
+            select(SupplierContact).where(SupplierContact.email.ilike(payload.sender)).limit(1)
         )
-        s_contact = s_contact_res.scalar_one_or_none()
+        s_contact = s_contact_res.scalars().first()
         if s_contact:
             supplier = await session.get(Supplier, s_contact.supplier_id)
+            if supplier and supplier.deleted_at is not None:
+                supplier = None
 
     # BUG-004: Match inquiry item strictly via explicit item_id, verified rfq_token, or active supplier RFQ.
     # Never blindly attach unmatched payloads to the most recent InquiryItem.
@@ -1844,6 +1921,13 @@ async def inbound_quotation_webhook(
     existing_count = len(quote_count_res.scalars().all())
     quote_number = f"QT-AUTO-{existing_count + 1:02d}"
 
+    parsed_exp_date = None
+    if ai_result.earliest_available_date:
+        try:
+            parsed_exp_date = datetime.strptime(ai_result.earliest_available_date.strip()[:10], "%Y-%m-%d").date()
+        except ValueError:
+            parsed_exp_date = None
+
     new_quotation = Quotation(
         id=uuid.uuid4(),
         quote_number=quote_number,
@@ -1852,10 +1936,8 @@ async def inbound_quotation_webhook(
         quantity=quoted_qty,
         unit_price=unit_p,
         total_cost=round(quoted_qty * unit_p, 2),
-        currency=ai_result.currency or "USD",
-        expected_receiving_date=datetime.strptime(ai_result.earliest_available_date, "%Y-%m-%d").date()
-        if ai_result.earliest_available_date
-        else None,
+        currency=(ai_result.currency or "CNY").upper(),
+        expected_receiving_date=parsed_exp_date,
         terms_and_conditions=f"{ai_result.price_terms or ''} • {ai_result.payment_terms or ''}".strip(" •") or None,
         remarks=ai_result.remarks or f"Auto-ingested via {payload.channel} from {payload.sender}",
         status=QuotationStatus.PENDING,
@@ -2010,10 +2092,12 @@ async def send_inquiry_email_message(
         .limit(1)
     )
     prev_msg = prev_msg_res.scalar_one_or_none()
+    import html as _html
+
     quoted_html = ""
     if prev_msg and prev_msg.message_text:
-        quoted_lines = prev_msg.message_text.strip().replace("\n", "<br/>")
-        sender_disp = prev_msg.sender_name or prev_msg.sender_contact or "Supplier"
+        quoted_lines = _html.escape(prev_msg.message_text.strip()).replace("\n", "<br/>")
+        sender_disp = _html.escape(prev_msg.sender_name or prev_msg.sender_contact or "Supplier")
         date_disp = prev_msg.created_at.strftime("%b %d, %Y, at %H:%M") if prev_msg.created_at else "earlier"
         quoted_html = f"""
         <br/><br/>
@@ -2023,12 +2107,17 @@ async def send_inquiry_email_message(
         </div>
         """
 
-    # Format email content
-    user_name = getattr(current_user, "display_name", None) or getattr(current_user, "full_name", None) or current_user.username or "Yinglima Procurement Team"
+    # Format email content (HTML-escaped to prevent injection)
+    user_name = _html.escape(
+        getattr(current_user, "display_name", None) or getattr(current_user, "full_name", None) or current_user.username or "Yinglima Procurement Team"
+    )
+    safe_body = _html.escape(payload.body or "")
+    safe_att_url = _html.escape(payload.attachment_url or "", quote=True)
+    safe_att_name = _html.escape(payload.attachment_filename or "Document")
     html_body = f"""
     <div style="font-family: Arial, sans-serif; font-size: 14px; color: #1e293b; line-height: 1.6;">
-        <div style="white-space: pre-wrap;">{payload.body}</div>
-        {f'<div style="margin-top: 16px; padding: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;"><a href="{payload.attachment_url}" target="_blank" style="color: #2563eb; font-weight: bold; text-decoration: underline;">📎 Download Attachment: {payload.attachment_filename or "Document"}</a></div>' if payload.attachment_url else ''}
+        <div style="white-space: pre-wrap;">{safe_body}</div>
+        {f'<div style="margin-top: 16px; padding: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;"><a href="{safe_att_url}" target="_blank" style="color: #2563eb; font-weight: bold; text-decoration: underline;">📎 Download Attachment: {safe_att_name}</a></div>' if payload.attachment_url else ''}
         {quoted_html}
         <br/><hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
         <div style="font-size: 12px; color: #64748b;">
@@ -2316,8 +2405,9 @@ async def wechat_inbound_message_callback(
     # 1. Match Supplier via WeCom UserID or WeChat Number
     supplier: Supplier | None = None
     from_user_digits = re.sub(r"\D", "", from_user)
-    all_suppliers_res = await session.execute(select(Supplier).limit(100))
-    for s in all_suppliers_res.scalars().all():
+    all_suppliers_res = await session.execute(select(Supplier).where(Supplier.deleted_at.is_(None)).limit(500))
+    all_suppliers = list(all_suppliers_res.scalars().all())
+    for s in all_suppliers:
         wc_num = getattr(s, "contact_wechat_number", None) or getattr(s, "wechat_number", None)
         if wc_num:
             wc_digits = re.sub(r"\D", "", wc_num)
@@ -2357,7 +2447,7 @@ async def wechat_inbound_message_callback(
             or f"#{cc_lower}" in content_lower
             or (len(cc_lower) >= 3 and cc_lower in content_lower)
         ):
-            inq_res = await session.execute(select(Inquiry).where(Inquiry.consignment_code_id == cc.id))
+            inq_res = await session.execute(select(Inquiry).where(Inquiry.consignment_code_id == cc.id, Inquiry.deleted_at.is_(None)))
             inq_obj = inq_res.scalars().first()
             if inq_obj:
                 matched_inquiry = inq_obj
@@ -2367,10 +2457,10 @@ async def wechat_inbound_message_callback(
         code_match = re.search(r"\[#?([^\]]+)\]", content) or re.search(r"#([a-zA-Z0-9_\-]+)", content)
         if code_match:
             found_code = code_match.group(1).strip()
-            cc_res = await session.execute(select(ConsignmentCode).where(ConsignmentCode.code.ilike(found_code)))
+            cc_res = await session.execute(select(ConsignmentCode).where(ConsignmentCode.code.ilike(found_code), ConsignmentCode.deleted_at.is_(None)))
             cc_obj = cc_res.scalars().first()
             if cc_obj:
-                inq_res = await session.execute(select(Inquiry).where(Inquiry.consignment_code_id == cc_obj.id))
+                inq_res = await session.execute(select(Inquiry).where(Inquiry.consignment_code_id == cc_obj.id, Inquiry.deleted_at.is_(None)))
                 matched_inquiry = inq_res.scalars().first()
 
     # 2b. Match by Product Code mentioned in message text (e.g. #DAR-01849, DAR-01849)
@@ -2423,15 +2513,12 @@ async def wechat_inbound_message_callback(
                         pass
 
     if not matched_inquiry:
-        recent_inq_res = await session.execute(select(Inquiry).order_by(Inquiry.created_at.desc()).limit(1))
-        matched_inquiry = recent_inq_res.scalars().first()
-
-    if not matched_inquiry:
+        logger.info("WeCom inbound message from %s could not be matched to any active inquiry; skipping blind fallback.", from_user)
         return PlainTextResponse(content="success", status_code=200)
 
     # If supplier wasn't matched by username/phone, match via company name in message text or outbound message
     if not supplier:
-        for s in all_suppliers_res.scalars().all():
+        for s in all_suppliers:
             if s.company_name and len(s.company_name) >= 5:
                 norm_s = re.sub(r"[^\w\s]", "", s.company_name.lower())
                 norm_c = re.sub(r"[^\w\s]", "", content_lower)
@@ -2496,7 +2583,11 @@ async def wechat_inbound_message_callback(
     if not consignment_items:
         return PlainTextResponse(content="success", status_code=200)
 
-    quote_supplier_id = supplier.id if supplier else (await session.execute(select(Supplier.id).limit(1))).scalar_one()
+    if not supplier:
+        logger.info("WeCom inbound message for inquiry %s has no matched supplier; skipping auto-quotation creation.", matched_inquiry.id)
+        return PlainTextResponse(content="success", status_code=200)
+
+    quote_supplier_id = supplier.id
 
     # Query which items in this consignment already have a quotation from this supplier
     item_ids = [ci.id for ci, _ in consignment_items]

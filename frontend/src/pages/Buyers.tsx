@@ -35,7 +35,7 @@ import { useLookup, useLookupNames } from "@/lib/lookups";
 import { usePendingGuard, useModalHistorySync, useAuth } from "@/lib/hooks";
 import { useConfirm } from "@/lib/confirm";
 import { handleFormEnterKeyNavigation } from "@/lib/formUtils";
-import { useLiveConnectionStatus, useLiveModule } from "@/lib/live/useLive";
+import { useLiveConnectionStatus } from "@/lib/live/useLive";
 import { useLiveList } from "@/lib/live/useLiveList";
 import type { Country, ImportHeader, ImportSummary, ProductCategory, ProductSubCategory, State } from "@/types";
 import type { Buyer, BuyerContact } from "@/types/buyers";
@@ -149,7 +149,10 @@ function extractSubscriberNumber(val: string | undefined | null): string {
     if (spaceIdx !== -1) {
       return trimmed.slice(spaceIdx + 1).replace(/\D/g, "");
     }
-    return ""; // Only prefix (e.g. "+256" or "+91") with no actual number!
+    if (/^\+\d{1,4}$/.test(trimmed)) {
+      return ""; // Only prefix (e.g. "+256" or "+91") with no actual number
+    }
+    return trimmed.replace(/\D/g, "");
   }
   return trimmed.replace(/\D/g, "");
 }
@@ -168,14 +171,38 @@ function validatePhoneNumber(val: string | undefined | null, fieldLabel = "Phone
   if (!subscriber) return null;
 
   const digits = val.replace(/\D/g, "");
-  if (digits.length < 7) {
-    return `${fieldLabel} must have at least 7 digits (including country code).`;
+  if (digits.length < 6) {
+    return `${fieldLabel} must have at least 6 digits (including country code).`;
   }
   if (digits.length > 15) {
     return `${fieldLabel} cannot exceed 15 digits (including country code).`;
   }
   return null;
 }
+
+function safeExternalUrl(raw: string): string | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  const candidate = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const BACKEND_SORT_COLUMNS: Record<number, string> = {
+  1: "created_at",
+  2: "company_name",
+  6: "current_status",
+  7: "potential",
+  8: "buyer_grade",
+  9: "created_at",
+};
 
 function BuyerSkeletonRows({
   count = 8,
@@ -332,10 +359,16 @@ interface BuyerListCacheEntry {
   timestamp: number;
 }
 const buyerListCache = new Map<string, BuyerListCacheEntry>();
+let buyerListCacheUserId: string | null = null;
 
 export function BuyersPage() {
-  const { hasPermission } = useAuth();
+  const { hasPermission, profile } = useAuth();
   const confirm = useConfirm();
+  const currentUserId = profile?.id ?? null;
+  if (buyerListCacheUserId !== currentUserId) {
+    buyerListCache.clear();
+    buyerListCacheUserId = currentUserId;
+  }
   const canCreate = hasPermission("buyer.create");
   const canUpdate = hasPermission("buyer.update");
   const canDelete = hasPermission("buyer.delete");
@@ -354,11 +387,6 @@ export function BuyersPage() {
   const [loading, setLoading] = useState(() => !initialCache);
   const [error, setError] = useState<unknown>(null);
   const [reloadCounter, setReloadCounter] = useState(0);
-
-  /* Live Real-time cross-tab synchronization */
-  useLiveModule("buyers", () => {
-    setReloadCounter((k) => k + 1);
-  });
 
   const [statusTab, setStatusTab] = useState<"active" | "inactive">("active");
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -385,25 +413,57 @@ export function BuyersPage() {
   } | null>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
 
-  /* Lookups for filter labels & options */
+  /* Selection & Detail View / Modal State (declared before lazy lookups) */
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [detailBuyer, setDetailBuyer] = useState<Buyer | null>(null);
+  const [modalMode, setModalMode] = useState<ModalMode>(null);
+  const [isFilterPanelOpen, setIsFilterPanelOpen] = useState(false);
+
+  /* Lookups for filter labels & options (lazy-load states & buyerTypes on demand) */
   const countries = useLookup<Country>("/masters/countries", 250);
-  const states = useLookup<State>("/masters/states", 500);
+  const states = useLookup<State>("/masters/states", 500, false, Boolean(modalMode || detailBuyer));
   const categories = useLookup<ProductCategory>("/masters/product-categories", 250);
   const subCategories = useLookup<ProductSubCategory>("/masters/product-sub-categories", 500);
   // Permission-free name-only fallback: a user with access to Buyers but not
   // to the Categories/Sub-Categories master modules still needs to see the
   // NAME of a category already linked to a buyer they're allowed to view.
-  // The full lookups above return empty for that user (403 on ".view"), so
-  // renderChips falls back to these to avoid showing raw UUIDs. See
-  // app.masters.product_categories.routes.lookup_categories on the backend.
   const categoryNamesFallback = useLookupNames("/masters/product-categories");
   const subCategoryNamesFallback = useLookupNames("/masters/product-sub-categories");
-  const buyerTypes = useLookup<{ id: string; name: string }>("/masters/buyer-types", 250);
-  const allBuyersLookup = useLookup<Buyer>("/buyers", 1000);
+  const buyerTypes = useLookup<{ id: string; name: string }>(
+    "/masters/buyer-types",
+    250,
+    false,
+    Boolean(isFilterPanelOpen || modalMode)
+  );
+
+  const countryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of countries.items) map.set(c.id, c.name);
+    return map;
+  }, [countries.items]);
+
+  const stateNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of states.items) map.set(s.id, s.name);
+    return map;
+  }, [states.items]);
+
+  const categoryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categoryNamesFallback.items) map.set(c.id, c.name);
+    for (const c of categories.items) map.set(c.id, c.name);
+    return map;
+  }, [categories.items, categoryNamesFallback.items]);
+
+  const subCategoryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sc of subCategoryNamesFallback.items) map.set(sc.id, sc.name);
+    for (const sc of subCategories.items) map.set(sc.id, sc.name);
+    return map;
+  }, [subCategories.items, subCategoryNamesFallback.items]);
 
   /* Modal state for viewing full list of categories/subcategories via Eye Icon */
   const [chipModalData, setChipModalData] = useState<{ title: string; items: string[] } | null>(null);
-
 
   /* Top Filters */
   const [searchInput, setSearchInput] = useState("");
@@ -415,80 +475,62 @@ export function BuyersPage() {
   const [countryFilter, setCountryFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [subCategoryFilter, setSubCategoryFilter] = useState("");
-  const [isFilterPanelOpen, setIsFilterPanelOpen] = useState(false);
 
   /* Sorting State */
   const [sortColIndex, setSortColIndex] = useState<number | null>(null);
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
 
-  const handleHeaderSort = useCallback((colIdx: number) => {
-    setSortColIndex((prevCol) => {
-      if (prevCol === colIdx) {
+  const handleHeaderSort = useCallback(
+    (colIdx: number) => {
+      let nextCol: number | null;
+      let nextDir: "asc" | "desc";
+      if (sortColIndex === colIdx) {
         if (sortDirection === "asc") {
-          setSortDirection("desc");
-          return colIdx;
+          nextCol = colIdx;
+          nextDir = "desc";
         } else {
-          setSortDirection("asc");
-          return null;
+          nextCol = null;
+          nextDir = "asc";
         }
       } else {
-        setSortDirection("asc");
-        return colIdx;
+        nextCol = colIdx;
+        nextDir = "asc";
       }
-    });
-  }, [sortDirection]);
+      setSortColIndex(nextCol);
+      setSortDirection(nextDir);
+      if (BACKEND_SORT_COLUMNS[colIdx] || (sortColIndex !== null && BACKEND_SORT_COLUMNS[sortColIndex])) {
+        setCurrentPage(1);
+      }
+    },
+    [sortColIndex, sortDirection]
+  );
 
   const sortedRows = useMemo(() => {
     if (sortColIndex === null) return rows;
+    if (BACKEND_SORT_COLUMNS[sortColIndex]) return rows;
     const list = [...rows];
     list.sort((a, b) => {
       let valA: string | number = "";
       let valB: string | number = "";
       switch (sortColIndex) {
-        case 1: {
-          const tA = (a as any).created_at ? new Date((a as any).created_at).getTime() : 0;
-          const tB = (b as any).created_at ? new Date((b as any).created_at).getTime() : 0;
-          return sortDirection === "asc" ? tA - tB : tB - tA;
-        }
-        case 2:
-          valA = a.company_name || "";
-          valB = b.company_name || "";
-          break;
         case 3:
           valA = a.buyer_type || "";
           valB = b.buyer_type || "";
           break;
         case 4:
           valA = [
-            ...(a.category_ids || []).map((id) => categories.items.find((c) => c.id === id)?.name || categoryNamesFallback.items.find((c) => c.id === id)?.name || ""),
-            ...(a.sub_category_ids || []).map((id) => subCategories.items.find((sc) => sc.id === id)?.name || subCategoryNamesFallback.items.find((sc) => sc.id === id)?.name || ""),
+            ...(a.category_ids || []).map((id) => categoryNameMap.get(id) || ""),
+            ...(a.sub_category_ids || []).map((id) => subCategoryNameMap.get(id) || ""),
           ].filter(Boolean).join(", ");
           valB = [
-            ...(b.category_ids || []).map((id) => categories.items.find((c) => c.id === id)?.name || categoryNamesFallback.items.find((c) => c.id === id)?.name || ""),
-            ...(b.sub_category_ids || []).map((id) => subCategories.items.find((sc) => sc.id === id)?.name || subCategoryNamesFallback.items.find((sc) => sc.id === id)?.name || ""),
+            ...(b.category_ids || []).map((id) => categoryNameMap.get(id) || ""),
+            ...(b.sub_category_ids || []).map((id) => subCategoryNameMap.get(id) || ""),
           ].filter(Boolean).join(", ");
           break;
         case 5:
-          valA = countries.items.find((c) => c.id === a.country_id)?.name || "";
-          valB = countries.items.find((c) => c.id === b.country_id)?.name || "";
+          valA = countryNameMap.get(a.country_id) || "";
+          valB = countryNameMap.get(b.country_id) || "";
           break;
-        case 6:
-          valA = a.current_status || "";
-          valB = b.current_status || "";
-          break;
-        case 7:
-          valA = a.potential || "";
-          valB = b.potential || "";
-          break;
-        case 8:
-          valA = a.buyer_grade || "";
-          valB = b.buyer_grade || "";
-          break;
-        case 9: {
-          const tA = (a as any).created_at ? new Date((a as any).created_at).getTime() : 0;
-          const tB = (b as any).created_at ? new Date((b as any).created_at).getTime() : 0;
-          return sortDirection === "asc" ? tA - tB : tB - tA;
-        }
         default:
           return 0;
       }
@@ -499,22 +541,21 @@ export function BuyersPage() {
         : strB.localeCompare(strA, undefined, { numeric: true, sensitivity: "base" });
     });
     return list;
-  }, [rows, sortColIndex, sortDirection, categories.items, subCategories.items, countries.items, categoryNamesFallback.items, subCategoryNamesFallback.items]);
+  }, [rows, sortColIndex, sortDirection, categoryNameMap, subCategoryNameMap, countryNameMap]);
 
-  /* Selection & Detail View */
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [detailBuyer, setDetailBuyer] = useState<Buyer | null>(null);
-
-  /* Form & Tabs State */
-  const [modalMode, setModalMode] = useState<ModalMode>(null);
+  /* Trash conflict state */
   const [trashConflict, setTrashConflict] = useState<TrashConflictInfo | null>(null);
 
   const [searchParams, setSearchParams] = useSearchParams();
   const deepLinkBuyerId = searchParams.get("id");
   const activeFetchBuyerIdRef = useRef<string | null>(null);
+  const detailRequestSeqRef = useRef(0);
+  const editRequestSeqRef = useRef(0);
 
   const handleCloseDetailBuyer = useCallback(() => {
+    detailRequestSeqRef.current += 1;
     setDetailBuyer(null);
+    setDetailLoading(false);
     activeFetchBuyerIdRef.current = null;
     setSearchParams((prev) => {
       if (!prev.has("id")) return prev;
@@ -527,17 +568,22 @@ export function BuyersPage() {
   const [detailLoading, setDetailLoading] = useState(false);
 
   const handleOpenDetail = useCallback(async (buyer: Buyer) => {
+    const seq = ++detailRequestSeqRef.current;
     setDetailBuyer(buyer);
     setDetailLoading(true);
     try {
       const { data } = await apiGet<Buyer>(`/buyers/${buyer.id}`);
-      if (data) {
+      if (detailRequestSeqRef.current === seq && data) {
         setDetailBuyer(data);
       }
     } catch (err) {
-      console.error("Failed to load full buyer detail for drawer:", err);
+      if (detailRequestSeqRef.current === seq) {
+        console.error("Failed to load full buyer detail for drawer:", err);
+      }
     } finally {
-      setDetailLoading(false);
+      if (detailRequestSeqRef.current === seq) {
+        setDetailLoading(false);
+      }
     }
   }, []);
 
@@ -591,6 +637,8 @@ export function BuyersPage() {
   }, [deepLinkBuyerId, setSearchParams]);
   const [editTab, setEditTab] = useState<"profile" | "contacts">("profile");
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingVersion, setEditingVersion] = useState<number | undefined>(undefined);
+  const [editingInitialStatus, setEditingInitialStatus] = useState<string | null>(null);
   const [form, setForm] = useState(EMPTY_BUYER_FORM);
   const [categoryIds, setCategoryIds] = useState<string[]>([]);
   const [subCategoryIds, setSubCategoryIds] = useState<string[]>([]);
@@ -718,7 +766,25 @@ export function BuyersPage() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  /* Clear selected checkboxes when view/page/filters change */
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [
+    currentPage,
+    pageSize,
+    statusTab,
+    effectiveSearch,
+    buyerTypeFilter,
+    statusFilter,
+    potentialFilter,
+    gradeFilter,
+    countryFilter,
+    categoryFilter,
+    subCategoryFilter,
+  ]);
+
   /* Fetch Data */
+  const backendSortBy = sortColIndex !== null ? BACKEND_SORT_COLUMNS[sortColIndex] : undefined;
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -734,26 +800,48 @@ export function BuyersPage() {
         country_id: countryFilter || undefined,
         category_id: categoryFilter || undefined,
         sub_category_id: subCategoryFilter || undefined,
+        sort_by: backendSortBy,
+        sort_order: backendSortBy ? sortDirection : undefined,
       };
 
+      const isDefaultUnfilteredQuery =
+        !effectiveSearch &&
+        !buyerTypeFilter &&
+        !statusFilter &&
+        !potentialFilter &&
+        !gradeFilter &&
+        !countryFilter &&
+        !categoryFilter &&
+        !subCategoryFilter &&
+        statusTab === "active" &&
+        currentPage === 1 &&
+        pageSize === 50 &&
+        !backendSortBy;
+
       const queryKey = toQueryString(params);
-      const cached = buyerListCache.get(queryKey) || buyerListCache.get("default");
-      if (!cached && rows.length === 0) {
+      const cached =
+        buyerListCache.get(queryKey) || (isDefaultUnfilteredQuery ? buyerListCache.get("default") : undefined);
+      if (cached) {
+        setRows(cached.rows);
+        setTotalRecords(cached.totalRecords);
+      } else {
         setLoading(true);
       }
       setError(null);
       try {
-        const { data, meta } = await apiGet<Buyer[]>("/buyers" + toQueryString(params));
+        const { data, meta } = await apiGet<Buyer[]>("/buyers" + queryKey);
         if (!cancelled) {
           const list = data || [];
           const total = meta?.pagination?.total_records ?? list.length ?? 0;
           setRows(list);
           setTotalRecords(total);
           buyerListCache.set(queryKey, { rows: list, totalRecords: total, timestamp: Date.now() });
-          buyerListCache.set("default", { rows: list, totalRecords: total, timestamp: Date.now() });
+          if (isDefaultUnfilteredQuery) {
+            buyerListCache.set("default", { rows: list, totalRecords: total, timestamp: Date.now() });
+          }
         }
       } catch (err) {
-        if (!cancelled && !cached) setError(err);
+        if (!cancelled) setError(err);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -773,6 +861,8 @@ export function BuyersPage() {
     countryFilter,
     categoryFilter,
     subCategoryFilter,
+    backendSortBy,
+    sortDirection,
     reloadCounter,
   ]);
 
@@ -825,13 +915,14 @@ export function BuyersPage() {
     // this Phase 2 integration existed) -- correctness over
     // completeness. Unfiltered page 1 is the one case where "does this
     // record belong in view" has an unambiguous, filter-free answer.
-    shouldSkip: () => hasActiveFilterOrSearch || currentPage !== 1,
+    shouldSkip: () => hasActiveFilterOrSearch || currentPage !== 1 || statusTab !== "active" || Boolean(backendSortBy),
     // No buildFromEvent: `changes` is deliberately a small partial
     // payload (see Event's own docstring), not a full Buyer record, so a
     // live `buyer.created` for a row not already loaded is safely
     // ignored rather than inserting an incomplete row -- the person will
     // see it on their next natural page load/refresh.
     onApplied: (result) => {
+      buyerListCache.clear();
       if (result.action === "created" || result.action === "deleted") {
         setTotalRecords((prevTotal) => (result.action === "created" ? prevTotal + 1 : Math.max(0, prevTotal - 1)));
       }
@@ -860,6 +951,7 @@ export function BuyersPage() {
       // mounts, which would otherwise double-fetch redundantly right
       // alongside the page's own initial REST load.
       if (hasConnectedBeforeRef.current && wasDisconnectedRef.current) {
+        buyerListCache.clear();
         reload();
       }
       hasConnectedBeforeRef.current = true;
@@ -998,26 +1090,18 @@ export function BuyersPage() {
     [subCategories.items, subCategoryNamesFallback.items]
   );
 
-  /* Chip / Popover Render Helper */
+  /* Chip / Popover Render Helper (O(1) Map lookup) */
   function renderChips(
     ids: string[] | undefined,
-    itemsList: Array<{ id: string; name: string }>,
+    nameMap: Map<string, string>,
     fieldTitle = "Selected Items",
-    fallbackItemsList?: Array<{ id: string; name: string }>,
     icon = "🏷️",
     maxWidth = "175px",
     maxLines = 1,
     showSinglePopover = false
   ) {
     if (!ids || !ids.length) return <span style={{ color: "#94a3b8" }}>—</span>;
-    const names = ids
-      .map(
-        (id) =>
-          itemsList.find((x) => x.id === id)?.name ||
-          fallbackItemsList?.find((x) => x.id === id)?.name ||
-          id
-      )
-      .filter(Boolean);
+    const names = ids.map((id) => nameMap.get(id) || id).filter(Boolean);
 
     return (
       <ItemPopoverCell
@@ -1034,6 +1118,7 @@ export function BuyersPage() {
   }
 
   function openCreate() {
+    editRequestSeqRef.current += 1;
     const initCountryId = defaultUgandaId || (countries.items[0]?.id ?? "");
     const initCountry = countries.items.find((c) => c.id === initCountryId);
     const initPhoneCode = initCountry?.phone_code ? `+${initCountry.phone_code.trim().replace(/^\+/, "")} ` : "";
@@ -1041,6 +1126,10 @@ export function BuyersPage() {
     setModalMode("create");
     setEditTab("profile");
     setEditingId(null);
+    setEditingVersion(undefined);
+    setEditingInitialStatus(null);
+    setContactFormOpen(false);
+    setEditingContactId(null);
     setError(null);
     setWhatsappSameAsCalling(false);
     setValidationErrors({});
@@ -1061,9 +1150,14 @@ export function BuyersPage() {
   }
 
   async function openEdit(buyer: Buyer) {
+    const seq = ++editRequestSeqRef.current;
     setModalMode("edit");
     setEditTab("profile");
     setEditingId(buyer.id);
+    setEditingVersion(buyer.version);
+    setEditingInitialStatus(buyer.current_status || null);
+    setContactFormOpen(false);
+    setEditingContactId(null);
     setError(null);
     setValidationErrors({});
 
@@ -1073,7 +1167,7 @@ export function BuyersPage() {
     );
     setForm({
       company_name: buyer.company_name || "",
-      buyer_type: buyer.buyer_type || "",
+      buyer_type: (buyer.buyer_type || "").toLowerCase(),
       country_id: buyer.country_id,
       state_id: buyer.state_id || "",
       city: buyer.city || "",
@@ -1099,65 +1193,76 @@ export function BuyersPage() {
     setSubCategoryIds(buyer.sub_category_ids || []);
     setFormStateId(buyer.state_id || null);
     setFormCityId(null);
+    setContacts(buyer.contacts || []);
     setIsCompanyInputFocused(false);
-    if (buyer.city && buyer.country_id) {
-      void (async () => {
-        try {
-          const res = await apiGet<Array<{ id: string; name: string }>>(
-            `/masters/cities${toQueryString({ search: buyer.city, country_id: buyer.country_id, page: 1, page_size: 5 })}`
-          );
-          const matched = res.data?.find(
-            (c) => c.name.toLowerCase() === buyer.city?.toLowerCase() || c.id === buyer.city
-          );
-          if (matched) {
-            setFormCityId(matched.id);
-          }
-        } catch {
-          // ignore
-        }
-      })();
-    }
 
-    // 2. Fetch full buyer profile in background and enrich silently
+    // 2. Fetch full buyer profile (including contacts, emails, version, state/city) in a single request
     try {
       const { data } = await apiGet<Buyer>(`/buyers/${buyer.id}`);
+      if (editRequestSeqRef.current !== seq) return;
       if (data) {
-        setForm((f) => ({
-          ...f,
-          company_name: data.company_name || f.company_name,
-          buyer_type: data.buyer_type || f.buyer_type,
-          country_id: data.country_id || f.country_id,
-          state_id: data.state_id || f.state_id,
-          city: data.city || f.city,
-          address: data.address || f.address,
-          contact_salutation: data.contact_salutation || f.contact_salutation,
-          contact_full_name: data.contact_full_name || f.contact_full_name,
-          contact_designation: data.contact_designation || f.contact_designation,
-          contact_calling_number: data.contact_calling_number || f.contact_calling_number,
-          contact_whatsapp_number: data.contact_whatsapp_number || f.contact_whatsapp_number,
-          emails: data.emails && data.emails.length ? data.emails : f.emails,
-          tax_id_number: data.tax_id_number || f.tax_id_number,
-          website: data.website || f.website,
-          current_status: data.current_status || f.current_status,
-          product_range: data.product_range || f.product_range,
-          potential: data.potential || f.potential,
-          potential_reason: data.potential_reason || f.potential_reason,
-          buyer_grade: data.buyer_grade || f.buyer_grade,
-          currently_buying_from: data.currently_buying_from || f.currently_buying_from,
-          overall_remarks: data.overall_remarks || f.overall_remarks,
+        setEditingVersion(data.version);
+        setEditingInitialStatus(data.current_status || null);
+        setWhatsappSameAsCalling(
+          Boolean(data.contact_calling_number && data.contact_calling_number === data.contact_whatsapp_number)
+        );
+        setForm({
+          company_name: data.company_name || "",
+          buyer_type: (data.buyer_type || "").toLowerCase(),
+          country_id: data.country_id || "",
+          state_id: data.state_id || "",
+          city: data.city || "",
+          address: data.address || "",
+          contact_salutation: data.contact_salutation || "",
+          contact_full_name: data.contact_full_name || "",
+          contact_designation: data.contact_designation || "",
+          contact_calling_number: data.contact_calling_number || "",
+          contact_whatsapp_number: data.contact_whatsapp_number || "",
+          emails: data.emails || [],
+          tax_id_number: data.tax_id_number || "",
+          website: data.website || "",
+          current_status: data.current_status || "",
+          product_range: data.product_range || "",
+          potential: data.potential || "",
+          potential_reason: data.potential_reason || "",
+          buyer_grade: data.buyer_grade || "",
+          currently_buying_from: data.currently_buying_from || "",
+          overall_remarks: data.overall_remarks || "",
           is_active: data.is_active !== false ? "true" : "false",
-        }));
+        });
+        setFormStateId(data.state_id || null);
         if (data.category_ids) setCategoryIds(data.category_ids);
         if (data.sub_category_ids) setSubCategoryIds(data.sub_category_ids);
+        setContacts(data.contacts || []);
+
+        if (data.city && data.country_id) {
+          try {
+            const cityParams: Record<string, string | number> = {
+              search: data.city,
+              country_id: data.country_id,
+              page: 1,
+              page_size: 10,
+            };
+            if (data.state_id) cityParams.state_id = data.state_id;
+            const res = await apiGet<Array<{ id: string; name: string }>>(
+              `/masters/cities${toQueryString(cityParams)}`
+            );
+            if (editRequestSeqRef.current !== seq) return;
+            const matched = res.data?.find(
+              (c) => c.name.toLowerCase() === data.city?.toLowerCase() || c.id === data.city
+            );
+            if (matched) {
+              setFormCityId(matched.id);
+            }
+          } catch {
+            // ignore city lookup failure
+          }
+        }
       }
     } catch (err) {
-      console.error("Failed to load full buyer profile for editing:", err);
-    }
-    try {
-      const { data } = await apiGet<BuyerContact[]>(`/buyers/${buyer.id}/contacts`);
-      setContacts(data || []);
-    } catch {
-      setContacts([]);
+      if (editRequestSeqRef.current === seq) {
+        console.error("Failed to load full buyer profile for editing:", err);
+      }
     }
   }
 
@@ -1244,8 +1349,8 @@ export function BuyersPage() {
       if (whatsappErr) initialErrors["contact_whatsapp_number"] = whatsappErr;
     }
 
-    // 2. Real-time Field-level Duplicate checks
-    if (fieldDuplicates.companyWarning) {
+    // 2. Real-time Field-level Duplicate checks (allow Trash conflicts to reach backend so TrashConflictModal opens)
+    if (fieldDuplicates.companyWarning && !fieldDuplicates.companyInTrash) {
       initialErrors["company_name"] = fieldDuplicates.companyWarning;
     }
     if (fieldDuplicates.callingWarning) {
@@ -1264,8 +1369,7 @@ export function BuyersPage() {
     }
 
     const existingBuyer = rows.find((b) => b.id === editingId);
-    const payload = {
-      version: existingBuyer?.version,
+    const payload: Record<string, unknown> = {
       company_name: form.company_name.trim(),
       country_id: form.country_id,
       state_id: form.state_id || formStateId || null,
@@ -1280,11 +1384,7 @@ export function BuyersPage() {
       emails: form.emails,
       tax_id_number: form.tax_id_number.trim() || null,
       website: form.website.trim() || null,
-      current_status: form.current_status ? form.current_status.toLowerCase() : null,
       product_range: form.product_range.trim() || null,
-      potential: form.potential ? form.potential.toLowerCase() : null,
-      potential_reason: form.potential?.toLowerCase() === "no" ? (form.potential_reason.trim() || null) : null,
-      buyer_grade: form.buyer_grade ? form.buyer_grade.replace(/^Grade\s+/i, "").trim() : null,
       currently_buying_from: form.currently_buying_from.trim() || null,
       overall_remarks: form.overall_remarks.trim() || null,
       category_ids: categoryIds,
@@ -1292,11 +1392,37 @@ export function BuyersPage() {
       is_active: form.is_active === "true",
     };
 
+    if (modalMode === "edit") {
+      const resolvedVersion = editingVersion ?? existingBuyer?.version;
+      if (resolvedVersion !== undefined) {
+        payload.version = resolvedVersion;
+      }
+      if (canEditCurrentStatus) {
+        payload.current_status = form.current_status ? form.current_status.toLowerCase() : null;
+      }
+      if (canEditPotential) {
+        payload.potential = form.potential ? form.potential.toLowerCase() : null;
+        payload.potential_reason =
+          form.potential?.toLowerCase() === "no" ? form.potential_reason.trim() || null : null;
+      }
+      if (canEditClientGrade) {
+        payload.buyer_grade = form.buyer_grade ? form.buyer_grade.replace(/^Grade\s+/i, "").trim() : null;
+      }
+    } else {
+      payload.current_status = form.current_status ? form.current_status.toLowerCase() : null;
+      payload.potential = form.potential ? form.potential.toLowerCase() : null;
+      payload.potential_reason =
+        form.potential?.toLowerCase() === "no" ? form.potential_reason.trim() || null : null;
+      payload.buyer_grade = form.buyer_grade ? form.buyer_grade.replace(/^Grade\s+/i, "").trim() : null;
+    }
+
     setFormSubmitting(true);
     try {
+      const tabIsActive = statusTab === "active";
       if (modalMode === "create") {
         const { data: newBuyer } = await apiPost<Buyer>("/buyers", payload);
-        if (newBuyer) {
+        buyerListCache.clear();
+        if (newBuyer && newBuyer.is_active === tabIsActive && currentPage === 1 && !hasActiveFilterOrSearch) {
           setRows((prev) => [newBuyer, ...prev]);
           setTotalRecords((prev) => prev + 1);
         } else {
@@ -1304,8 +1430,15 @@ export function BuyersPage() {
         }
       } else if (editingId) {
         const { data: updatedBuyer } = await apiPatch<Buyer>(`/buyers/${editingId}`, payload);
+        buyerListCache.clear();
         if (updatedBuyer) {
-          setRows((prev) => prev.map((b) => (b.id === editingId ? updatedBuyer : b)));
+          setEditingVersion(updatedBuyer.version);
+          if (updatedBuyer.is_active !== tabIsActive) {
+            setRows((prev) => prev.filter((b) => b.id !== editingId));
+            setTotalRecords((prev) => Math.max(0, prev - 1));
+          } else {
+            setRows((prev) => prev.map((b) => (b.id === editingId ? updatedBuyer : b)));
+          }
           if (detailBuyer?.id === editingId) {
             setDetailBuyer(updatedBuyer);
           }
@@ -1313,7 +1446,6 @@ export function BuyersPage() {
           reload();
         }
       }
-      allBuyersLookup.reload?.();
       setError(null);
       setModalMode(null);
     } catch (err: any) {
@@ -1383,6 +1515,7 @@ export function BuyersPage() {
     await guardRowAction(`delete:${buyer.id}`, async () => {
       try {
         await apiDelete(`/buyers/${buyer.id}`);
+        buyerListCache.clear();
         setRows((prev) => prev.filter((b) => b.id !== buyer.id));
         setTotalRecords((prev) => Math.max(0, prev - 1));
       } catch (err) {
@@ -1394,12 +1527,17 @@ export function BuyersPage() {
   /* Contact Person Handlers */
   async function refreshBuyerProfileAfterContactChange(buyerId: string) {
     try {
-      const [buyerRes, contactsRes] = await Promise.all([
-        apiGet<Buyer>(`/buyers/${buyerId}`),
-        apiGet<BuyerContact[]>(`/buyers/${buyerId}/contacts`),
-      ]);
+      const buyerRes = await apiGet<Buyer>(`/buyers/${buyerId}`);
       if (buyerRes.data) {
         const fullBuyer = buyerRes.data;
+        buyerListCache.clear();
+        setEditingVersion(fullBuyer.version);
+        setWhatsappSameAsCalling(
+          Boolean(
+            fullBuyer.contact_calling_number &&
+              fullBuyer.contact_calling_number === fullBuyer.contact_whatsapp_number
+          )
+        );
         setForm((prev) => ({
           ...prev,
           contact_salutation: fullBuyer.contact_salutation || "",
@@ -1417,6 +1555,7 @@ export function BuyersPage() {
             r.id === buyerId
               ? {
                   ...r,
+                  version: fullBuyer.version,
                   contact_salutation: fullBuyer.contact_salutation || null,
                   contact_full_name: fullBuyer.contact_full_name || null,
                   contact_designation: fullBuyer.contact_designation || null,
@@ -1427,9 +1566,7 @@ export function BuyersPage() {
               : r
           )
         );
-      }
-      if (contactsRes.data) {
-        setContacts(contactsRes.data);
+        setContacts(fullBuyer.contacts || []);
       }
     } catch (err) {
       console.error("Failed to re-sync buyer profile after contact change:", err);
@@ -1556,9 +1693,7 @@ export function BuyersPage() {
   async function handleBulkActivate() {
     if (!selectedIds.length) return;
     const idsToActivate = [...selectedIds];
-    const previousRows = [...rows];
 
-    // 1. INSTANT 0ms OPTIMISTIC CUT-OFF
     setSelectedIds([]);
     if (statusTab === "inactive") {
       setRows((prev) => prev.filter((r) => !idsToActivate.includes(r.id)));
@@ -1566,15 +1701,17 @@ export function BuyersPage() {
       setRows((prev) => prev.map((r) => (idsToActivate.includes(r.id) ? { ...r, is_active: true } : r)));
     }
 
-    // 2. Server persistence
     await guardRowAction("bulk-activate", async () => {
-      try {
-        await Promise.all(idsToActivate.map((id) => apiPost(`/buyers/${id}/activate`)));
-        reload();
-      } catch (err) {
-        setRows(previousRows);
-        setSelectedIds(idsToActivate);
-        setError(err);
+      const results = await Promise.allSettled(idsToActivate.map((id) => apiPost(`/buyers/${id}/activate`)));
+      const failed = results.filter((res): res is PromiseRejectedResult => res.status === "rejected");
+      buyerListCache.clear();
+      reload();
+      if (failed.length > 0) {
+        setError(
+          new Error(
+            `Activated ${idsToActivate.length - failed.length} of ${idsToActivate.length} buyers. ${failed.length} failed.`
+          )
+        );
       }
     });
   }
@@ -1582,9 +1719,7 @@ export function BuyersPage() {
   async function handleBulkDeactivate() {
     if (!selectedIds.length) return;
     const idsToDeactivate = [...selectedIds];
-    const previousRows = [...rows];
 
-    // 1. INSTANT 0ms OPTIMISTIC CUT-OFF
     setSelectedIds([]);
     if (statusTab === "active") {
       setRows((prev) => prev.filter((r) => !idsToDeactivate.includes(r.id)));
@@ -1592,15 +1727,17 @@ export function BuyersPage() {
       setRows((prev) => prev.map((r) => (idsToDeactivate.includes(r.id) ? { ...r, is_active: false } : r)));
     }
 
-    // 2. Server persistence
     await guardRowAction("bulk-deactivate", async () => {
-      try {
-        await Promise.all(idsToDeactivate.map((id) => apiPost(`/buyers/${id}/deactivate`)));
-        reload();
-      } catch (err) {
-        setRows(previousRows);
-        setSelectedIds(idsToDeactivate);
-        setError(err);
+      const results = await Promise.allSettled(idsToDeactivate.map((id) => apiPost(`/buyers/${id}/deactivate`)));
+      const failed = results.filter((res): res is PromiseRejectedResult => res.status === "rejected");
+      buyerListCache.clear();
+      reload();
+      if (failed.length > 0) {
+        setError(
+          new Error(
+            `Deactivated ${idsToDeactivate.length - failed.length} of ${idsToDeactivate.length} buyers. ${failed.length} failed.`
+          )
+        );
       }
     });
   }
@@ -1619,21 +1756,26 @@ export function BuyersPage() {
       return;
     }
 
+    const idsToDelete = [...selectedIds];
     const confirmed = await confirm({
       title: "Delete Selected Buyers",
-      message: `Delete ${selectedIds.length} selected buyer(s)? This action cannot be undone.`,
+      message: `Delete ${idsToDelete.length} selected buyer(s)? This action cannot be undone.`,
       confirmLabel: "Delete Selected",
       variant: "danger",
     });
     if (!confirmed) return;
     await guardRowAction("bulk-delete", async () => {
-      try {
-        await Promise.all(selectedIds.map((id) => apiDelete(`/buyers/${id}`)));
-        setRows((prev) => prev.filter((r) => !selectedIds.includes(r.id)));
-        setTotalRecords((prev) => Math.max(0, prev - selectedIds.length));
-        setSelectedIds([]);
-      } catch (err) {
-        setError(err);
+      const results = await Promise.allSettled(idsToDelete.map((id) => apiDelete(`/buyers/${id}`)));
+      const failed = results.filter((res): res is PromiseRejectedResult => res.status === "rejected");
+      setSelectedIds([]);
+      buyerListCache.clear();
+      reload();
+      if (failed.length > 0) {
+        setError(
+          new Error(
+            `Deleted ${idsToDelete.length - failed.length} of ${idsToDelete.length} buyers. ${failed.length} failed.`
+          )
+        );
       }
     });
   }
@@ -1643,11 +1785,19 @@ export function BuyersPage() {
     setRows((prev) =>
       prev.map((b) => (b.id === buyerId ? { ...b, ...updates } : b))
     );
-    // 2. Persist to server in background
+    // 2. Persist to server in background & sync returned version/fields
     try {
-      await apiPatch(path, updates);
+      const { data: updatedBuyer } = await apiPatch<Buyer>(path, updates);
+      buyerListCache.clear();
+      if (updatedBuyer) {
+        setRows((prev) => prev.map((b) => (b.id === buyerId ? { ...b, ...updatedBuyer } : b)));
+        if (detailBuyer?.id === buyerId) {
+          setDetailBuyer(updatedBuyer);
+        }
+      }
     } catch (err) {
       setError(err);
+      buyerListCache.clear();
       reload();
     }
   }
@@ -1709,50 +1859,92 @@ export function BuyersPage() {
     [pinnedCols, colLeftOffsets, colRightOffsets, displayOrder]
   );
 
-  /* Real-time Field-level Duplicate Warnings */
-  const fieldDuplicates = useMemo(() => {
-    const cleanCompany = form.company_name.trim().toLowerCase().replace(/[\s-]/g, "");
-    const cleanCalling = extractSubscriberNumber(form.contact_calling_number) ? form.contact_calling_number.trim().replace(/\D/g, "") : "";
-    const cleanWhatsapp = extractSubscriberNumber(form.contact_whatsapp_number) ? form.contact_whatsapp_number.trim().replace(/\D/g, "") : "";
+  /* Real-time Server-side 3-Way Duplicate Warnings + Company Name Suggestions (only when Create/Edit modal is open) */
+  const [fieldDuplicates, setFieldDuplicates] = useState<{
+    companyWarning: string | null;
+    companyInTrash: boolean;
+    callingWarning: string | null;
+    whatsappWarning: string | null;
+    suggestions: Array<{ id: string; company_name: string; buyer_type?: string | null }>;
+  }>({
+    companyWarning: null,
+    companyInTrash: false,
+    callingWarning: null,
+    whatsappWarning: null,
+    suggestions: [],
+  });
 
-    let companyWarning: string | null = null;
-    let callingWarning: string | null = null;
-    let whatsappWarning: string | null = null;
-
-    if (!cleanCompany && !cleanCalling && !cleanWhatsapp) {
-      return { companyWarning, callingWarning, whatsappWarning };
+  useEffect(() => {
+    if (modalMode !== "create" && modalMode !== "edit") {
+      setFieldDuplicates({
+        companyWarning: null,
+        companyInTrash: false,
+        callingWarning: null,
+        whatsappWarning: null,
+        suggestions: [],
+      });
+      return;
     }
 
-    const buyerPool = allBuyersLookup.items.length > 0 ? allBuyersLookup.items : rows;
-    for (const r of buyerPool) {
-      if (modalMode === "edit" && r.id === editingId) continue;
+    const cleanCompany = form.company_name.trim();
+    const callingSub = extractSubscriberNumber(form.contact_calling_number);
+    const callingDigits = callingSub ? form.contact_calling_number.replace(/\D/g, "") : "";
+    const whatsappSub = extractSubscriberNumber(form.contact_whatsapp_number);
+    const whatsappDigits = whatsappSub ? form.contact_whatsapp_number.replace(/\D/g, "") : "";
 
-      const rComp = r.company_name.toLowerCase().replace(/[\s-]/g, "");
-      const rCall = (r.contact_calling_number || "").replace(/\D/g, "");
-      const rWhats = (r.contact_whatsapp_number || "").replace(/\D/g, "");
+    const queryCompany = cleanCompany || undefined;
+    const queryCalling = callingDigits.length >= 6 ? form.contact_calling_number.trim() : undefined;
+    const queryWhatsapp = whatsappDigits.length >= 6 ? form.contact_whatsapp_number.trim() : undefined;
 
-      // 1. Company Name Warning
-      if (cleanCompany && !companyWarning && rComp === cleanCompany) {
-        companyWarning = `Company name '${r.company_name}' already exists in Master.`;
-      }
-
-      // 2. Calling Number Warning (matches calling or whatsapp of any existing buyer)
-      if (cleanCalling && cleanCalling.length >= 6 && !callingWarning) {
-        if ((rCall && rCall === cleanCalling) || (rWhats && rWhats === cleanCalling)) {
-          callingWarning = `Calling number already exists (used by '${r.company_name}').`;
-        }
-      }
-
-      // 3. WhatsApp Number Warning (matches calling or whatsapp of any existing buyer)
-      if (cleanWhatsapp && cleanWhatsapp.length >= 6 && !whatsappWarning) {
-        if ((rCall && rCall === cleanWhatsapp) || (rWhats && rWhats === cleanWhatsapp)) {
-          whatsappWarning = `WhatsApp number already exists (used by '${r.company_name}').`;
-        }
-      }
+    if (!queryCompany && !queryCalling && !queryWhatsapp) {
+      setFieldDuplicates({
+        companyWarning: null,
+        companyInTrash: false,
+        callingWarning: null,
+        whatsappWarning: null,
+        suggestions: [],
+      });
+      return;
     }
 
-    return { companyWarning, callingWarning, whatsappWarning };
-  }, [form.company_name, form.contact_calling_number, form.contact_whatsapp_number, rows, allBuyersLookup.items, modalMode, editingId]);
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const { data } = await apiGet<{
+          company_warning?: string | null;
+          company_in_trash?: boolean;
+          calling_warning?: string | null;
+          whatsapp_warning?: string | null;
+          suggestions?: Array<{ id: string; company_name: string; buyer_type?: string | null }>;
+        }>(
+          "/buyers/check-duplicate" +
+            toQueryString({
+              company_name: queryCompany,
+              calling_number: queryCalling,
+              whatsapp_number: queryWhatsapp,
+              exclude_id: modalMode === "edit" && editingId ? editingId : undefined,
+            }),
+          { signal: controller.signal }
+        );
+        if (data) {
+          setFieldDuplicates({
+            companyWarning: data.company_warning || null,
+            companyInTrash: Boolean(data.company_in_trash),
+            callingWarning: data.calling_warning || null,
+            whatsappWarning: data.whatsapp_warning || null,
+            suggestions: data.suggestions || [],
+          });
+        }
+      } catch {
+        // ignore abort or transient check errors
+      }
+    }, 250);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [modalMode, editingId, form.company_name, form.contact_calling_number, form.contact_whatsapp_number]);
 
   /* ------------------------------------------------------------------------- */
   /* RENDER: DEDICATED FULL-PAGE IMPORT BUYERS VIEW (Matching Image 1)         */
@@ -1979,7 +2171,7 @@ export function BuyersPage() {
                   <input
                     ref={importFileInputRef}
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     style={{ display: "none" }}
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -2012,7 +2204,7 @@ export function BuyersPage() {
                 </button>
               </div>
               <div style={{ fontSize: "12px", color: "#64748b", marginTop: "6px" }}>
-                Only CSV, XLS, And XLSX Files Are Allowed. Maximum File Size: 8MB.
+                Only CSV and XLSX files are allowed. Maximum file size: 20 MB.
               </div>
             </div>
 
@@ -2030,10 +2222,10 @@ export function BuyersPage() {
                   color: "#334155",
                 }}
               >
-                <li>Upload Up To <strong>5,000 Rows</strong> Per File.</li>
-                <li>Avoid Special Characters (Like @ # $ % ^ & * ( ) ) In Text Fields.</li>
-                <li>Maximum Allowed File Size: <strong>8 MB</strong>.</li>
-                <li>Only <strong>.Csv</strong>, <strong>.Xls</strong>, And <strong>.Xlsx</strong> Files Are Accepted.</li>
+                <li>Upload up to <strong>10,000 rows</strong> per file.</li>
+                <li>Avoid special characters (like @ # $ % ^ &amp; * ( )) in text fields.</li>
+                <li>Maximum allowed file size: <strong>20 MB</strong>.</li>
+                <li>Only <strong>.csv</strong> and <strong>.xlsx</strong> files are accepted.</li>
                 <li>Mandatory Columns: <strong>Company Name</strong> And <strong>Country</strong>.</li>
                 <li><strong>Company Name</strong> Must Be Unique.</li>
                 <li><strong>Country, Product Category, Product Sub Category, And Buyer Type</strong> Must Already Exist In The System.</li>
@@ -2115,6 +2307,7 @@ export function BuyersPage() {
                 if (summary) {
                   setImportSummary(summary);
                 }
+                buyerListCache.clear();
                 reload();
               }}
               onError={(msg) => {
@@ -2294,37 +2487,13 @@ export function BuyersPage() {
                       {(() => {
                         const typed = (form.company_name || "").trim();
                         if (!typed) return null;
-                        const cleanTyped = typed.toLowerCase().replace(/[\s-]/g, "");
-
-                        const pool = allBuyersLookup.items.length > 0 ? allBuyersLookup.items : rows;
-
-                        const exact = pool.find((b) => {
-                          if (editingId && String(b.id).toLowerCase() === String(editingId).toLowerCase()) return false;
-                          const bName = (b.company_name || "").toLowerCase().replace(/[\s-]/g, "");
-                          return bName === cleanTyped;
-                        });
-
-                        const matches = pool
-                          .filter((b) => {
-                            if (editingId && String(b.id).toLowerCase() === String(editingId).toLowerCase()) return false;
-                            const bName = (b.company_name || "").toLowerCase().replace(/[\s-]/g, "");
-                            return bName.includes(cleanTyped);
-                          })
-                          .sort((a, b) => {
-                            const aClean = (a.company_name || "").toLowerCase().replace(/[\s-]/g, "");
-                            const bClean = (b.company_name || "").toLowerCase().replace(/[\s-]/g, "");
-                            const aStarts = aClean.startsWith(cleanTyped);
-                            const bStarts = bClean.startsWith(cleanTyped);
-                            if (aStarts && !bStarts) return -1;
-                            if (!aStarts && bStarts) return 1;
-                            return (a.company_name || "").localeCompare(b.company_name || "");
-                          })
-                          .slice(0, 8);
+                        const matches = fieldDuplicates.suggestions;
+                        const hasDuplicate = Boolean(fieldDuplicates.companyWarning);
 
                         return (
                           <>
                             {/* Floating Suggestion Dropdown (Untouchable / Non-selectable suggestions) */}
-                            {isCompanyInputFocused && matches.length > 0 && (
+                            {isCompanyInputFocused && (matches.length > 0 || hasDuplicate) && (
                               <div
                                 onMouseDown={(e) => e.preventDefault()}
                                 style={{
@@ -2342,7 +2511,7 @@ export function BuyersPage() {
                                   padding: 0,
                                 }}
                               >
-                                {exact && (
+                                {hasDuplicate && (
                                   <div
                                     style={{
                                       padding: "8px 12px",
@@ -2357,106 +2526,110 @@ export function BuyersPage() {
                                     }}
                                   >
                                     <span>⛔</span>
-                                    <span>Buyer "{exact.company_name}" already exists in Master! Cannot save duplicate.</span>
+                                    <span>{fieldDuplicates.companyWarning}</span>
                                   </div>
                                 )}
-                                <div
-                                  style={{
-                                    padding: "7px 12px",
-                                    fontSize: "11px",
-                                    fontWeight: 700,
-                                    textTransform: "uppercase",
-                                    letterSpacing: "0.05em",
-                                    color: "#64748b",
-                                    borderBottom: "1px solid #f1f5f9",
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    background: "#f8fafc",
-                                  }}
-                                >
-                                  <span>Existing in Master ({matches.length})</span>
-                                  <span
-                                    style={{
-                                      fontSize: "10px",
-                                      fontWeight: 600,
-                                      background: "#f1f5f9",
-                                      color: "#64748b",
-                                      padding: "1px 6px",
-                                      borderRadius: "4px",
-                                      textTransform: "none",
-                                    }}
-                                  >
-                                    Reference Only (Non-selectable)
-                                  </span>
-                                </div>
-                                <div style={{ padding: "4px 0" }}>
-                                  {matches.map((b) => {
-                                    const isThisExact = (b.company_name || "").trim().toLowerCase() === typed.toLowerCase();
-                                    return (
-                                      <div
-                                        key={b.id || b.company_name}
+                                {matches.length > 0 && (
+                                  <>
+                                    <div
+                                      style={{
+                                        padding: "7px 12px",
+                                        fontSize: "11px",
+                                        fontWeight: 700,
+                                        textTransform: "uppercase",
+                                        letterSpacing: "0.05em",
+                                        color: "#64748b",
+                                        borderBottom: "1px solid #f1f5f9",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        background: "#f8fafc",
+                                      }}
+                                    >
+                                      <span>Existing in Master ({matches.length})</span>
+                                      <span
                                         style={{
-                                          padding: "8px 12px",
-                                          display: "flex",
-                                          alignItems: "center",
-                                          justifyContent: "space-between",
-                                          fontSize: "12.5px",
-                                          color: isThisExact ? "#dc2626" : "#334155",
-                                          backgroundColor: isThisExact ? "#fff5f5" : "transparent",
-                                          borderLeft: isThisExact ? "3px solid #ef4444" : "3px solid transparent",
-                                          userSelect: "none",
-                                          pointerEvents: "none",
-                                          cursor: "default",
+                                          fontSize: "10px",
+                                          fontWeight: 600,
+                                          background: "#f1f5f9",
+                                          color: "#64748b",
+                                          padding: "1px 6px",
+                                          borderRadius: "4px",
+                                          textTransform: "none",
                                         }}
                                       >
-                                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                          <span style={{ color: "#94a3b8", fontSize: "13px" }}>🏢</span>
-                                          <span style={{ fontWeight: isThisExact ? 700 : 500 }}>{b.company_name}</span>
-                                        </div>
-                                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                                          {b.buyer_type && (
-                                            <span
-                                              style={{
-                                                fontSize: "10.5px",
-                                                padding: "1px 6px",
-                                                borderRadius: "4px",
-                                                background: "#f1f5f9",
-                                                color: "#475569",
-                                                fontWeight: 500,
-                                              }}
-                                            >
-                                              {b.buyer_type}
-                                            </span>
-                                          )}
-                                          <span style={{ fontSize: "10px", color: "#94a3b8", fontStyle: "italic" }}>
-                                            (In master)
-                                          </span>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                                <div
-                                  style={{
-                                    padding: "6px 12px",
-                                    borderTop: "1px solid #f1f5f9",
-                                    fontSize: "11px",
-                                    color: "#64748b",
-                                    background: "#f8fafc",
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: "4px",
-                                  }}
-                                >
-                                  <span>ℹ️</span>
-                                  <span>Existing master suggestions. You can type freely without selecting.</span>
-                                </div>
+                                        Reference Only (Non-selectable)
+                                      </span>
+                                    </div>
+                                    <div style={{ padding: "4px 0" }}>
+                                      {matches.map((b) => {
+                                        const isThisExact = (b.company_name || "").trim().toLowerCase() === typed.toLowerCase();
+                                        return (
+                                          <div
+                                            key={b.id || b.company_name}
+                                            style={{
+                                              padding: "8px 12px",
+                                              display: "flex",
+                                              alignItems: "center",
+                                              justifyContent: "space-between",
+                                              fontSize: "12.5px",
+                                              color: isThisExact ? "#dc2626" : "#334155",
+                                              backgroundColor: isThisExact ? "#fff5f5" : "transparent",
+                                              borderLeft: isThisExact ? "3px solid #ef4444" : "3px solid transparent",
+                                              userSelect: "none",
+                                              pointerEvents: "none",
+                                              cursor: "default",
+                                            }}
+                                          >
+                                            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                              <span style={{ color: "#94a3b8", fontSize: "13px" }}>🏢</span>
+                                              <span style={{ fontWeight: isThisExact ? 700 : 500 }}>{b.company_name}</span>
+                                            </div>
+                                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                              {b.buyer_type && (
+                                                <span
+                                                  style={{
+                                                    fontSize: "10.5px",
+                                                    padding: "1px 6px",
+                                                    borderRadius: "4px",
+                                                    background: "#f1f5f9",
+                                                    color: "#475569",
+                                                    fontWeight: 500,
+                                                  }}
+                                                >
+                                                  {b.buyer_type}
+                                                </span>
+                                              )}
+                                              <span style={{ fontSize: "10px", color: "#94a3b8", fontStyle: "italic" }}>
+                                                (In master)
+                                              </span>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                    <div
+                                      style={{
+                                        padding: "6px 12px",
+                                        borderTop: "1px solid #f1f5f9",
+                                        fontSize: "11px",
+                                        color: "#64748b",
+                                        background: "#f8fafc",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: "4px",
+                                      }}
+                                    >
+                                      <span>ℹ️</span>
+                                      <span>Existing master suggestions. You can type freely without selecting.</span>
+                                    </div>
+                                  </>
+                                )}
                               </div>
                             )}
 
-                            {/* Static alert when input blurred or exact match duplicate */}
-                            {exact && !isCompanyInputFocused && (
+                            {/* Static alert when input blurred and exact duplicate exists */}
+                            {hasDuplicate && !isCompanyInputFocused && (
                               <div
                                 style={{
                                   marginTop: "6px",
@@ -2472,7 +2645,7 @@ export function BuyersPage() {
                                   border: "1px solid #fecaca",
                                 }}
                               >
-                                <span>⛔</span> Buyer "{exact.company_name}" already exists in Buyer Master! Cannot save duplicate.
+                                <span>⛔</span> {fieldDuplicates.companyWarning}
                               </div>
                             )}
                           </>
@@ -2657,6 +2830,7 @@ export function BuyersPage() {
                       <option value="Mr.">Mr.</option>
                       <option value="Mrs.">Mrs.</option>
                       <option value="Ms.">Ms.</option>
+                      <option value="Dr.">Dr.</option>
                     </SelectField>
                     <TextField id="contact_full_name" label="Full Name" placeholder="Contact Person Full Name" value={form.contact_full_name} onChange={(v) => setField("contact_full_name", v)} />
                     <TextField id="contact_designation" label="Designation" placeholder="e.g. Purchase Manager / Owner" value={form.contact_designation} onChange={(v) => setField("contact_designation", v)} />
@@ -2684,12 +2858,24 @@ export function BuyersPage() {
                     <PhoneGroupField
                       id="contact_whatsapp_number"
                       label={
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
                           <span>WhatsApp Number (with country code, max 15 digits)</span>
-                          <label style={{ fontSize: "11px", color: "#64748b", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                          <span
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const nextChecked = !whatsappSameAsCalling;
+                              setWhatsappSameAsCalling(nextChecked);
+                              if (nextChecked) {
+                                setField("contact_whatsapp_number", form.contact_calling_number);
+                              }
+                            }}
+                            style={{ fontSize: "11px", color: "#64748b", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px", userSelect: "none" }}
+                          >
                             <input
                               type="checkbox"
                               checked={whatsappSameAsCalling}
+                              onClick={(e) => e.stopPropagation()}
                               onChange={(e) => {
                                 const checked = e.target.checked;
                                 setWhatsappSameAsCalling(checked);
@@ -2699,8 +2885,8 @@ export function BuyersPage() {
                               }}
                             />
                             Same as calling
-                          </label>
-                        </div>
+                          </span>
+                        </span>
                       }
                       placeholder="700000000"
                       value={form.contact_whatsapp_number}
@@ -2749,19 +2935,25 @@ export function BuyersPage() {
                 <div>
                   <div style={sectionTitleStyle}>Sales Pipeline Status &amp; Potential</div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "16px" }}>
-                    <SelectField
-                      id="current_status"
-                      label="Current Status"
-                      value={form.current_status}
-                      disabled={Boolean(editingId && !canEditCurrentStatus)}
-                      onChange={(v) => setField("current_status", v)}
-                    >
-                      <option value="">-- Select Status --</option>
-                      {(!rows.find((b) => b.id === editingId) || rows.find((b) => b.id === editingId)?.current_status !== "existing") && (
-                        <option value="new">New</option>
-                      )}
-                      <option value="existing">Existing</option>
-                    </SelectField>
+                    {(() => {
+                      const isLockedExisting =
+                        modalMode === "edit" &&
+                        (editingInitialStatus === "existing" ||
+                          rows.find((b) => b.id === editingId)?.current_status === "existing");
+                      return (
+                        <SelectField
+                          id="current_status"
+                          label="Current Status"
+                          value={form.current_status}
+                          disabled={Boolean(editingId && !canEditCurrentStatus) || isLockedExisting}
+                          onChange={(v) => setField("current_status", v)}
+                        >
+                          {!isLockedExisting && <option value="">-- Select Status --</option>}
+                          {!isLockedExisting && <option value="new">New</option>}
+                          <option value="existing">Existing</option>
+                        </SelectField>
+                      );
+                    })()}
 
                     <SelectField
                       id="potential"
@@ -3077,6 +3269,7 @@ export function BuyersPage() {
                             <option value="Mr.">Mr.</option>
                             <option value="Mrs.">Mrs.</option>
                             <option value="Ms.">Ms.</option>
+                            <option value="Dr.">Dr.</option>
                           </SelectField>
                           <TextField id="person_name" label="Full Name *" required placeholder="Contact Name" value={contactForm.person_name} onChange={(v) => setContactForm((prev) => ({ ...prev, person_name: v }))} />
                         </div>
@@ -3140,29 +3333,43 @@ export function BuyersPage() {
                           ))}
                         </SelectField>
 
-                        <label
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "10px",
-                            fontSize: "13px",
-                            fontWeight: 600,
-                            color: "#1e293b",
-                            cursor: "pointer",
-                            padding: "10px 14px",
-                            background: "#f8fafc",
-                            border: "1px solid #e2e8f0",
-                            borderRadius: "6px",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(contactForm.is_primary)}
-                            onChange={(e) => setContactForm((prev) => ({ ...prev, is_primary: e.target.checked }))}
-                            style={{ width: "16px", height: "16px", cursor: "pointer", accentColor: "#2563eb" }}
-                          />
-                          <span>★ Set as Primary Contact Person (syncs directly to Profile tab)</span>
-                        </label>
+                        {(() => {
+                          const isEditingExistingPrimary = Boolean(
+                            editingContactId && contacts.find((c) => c.id === editingContactId)?.is_primary
+                          );
+                          return (
+                            <label
+                              title={
+                                isEditingExistingPrimary
+                                  ? "Promote another contact to Primary in order to change the primary contact."
+                                  : undefined
+                              }
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "10px",
+                                fontSize: "13px",
+                                fontWeight: 600,
+                                color: "#1e293b",
+                                cursor: isEditingExistingPrimary ? "not-allowed" : "pointer",
+                                opacity: isEditingExistingPrimary ? 0.75 : 1,
+                                padding: "10px 14px",
+                                background: "#f8fafc",
+                                border: "1px solid #e2e8f0",
+                                borderRadius: "6px",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(contactForm.is_primary)}
+                                disabled={isEditingExistingPrimary}
+                                onChange={(e) => setContactForm((prev) => ({ ...prev, is_primary: e.target.checked }))}
+                                style={{ width: "16px", height: "16px", cursor: isEditingExistingPrimary ? "not-allowed" : "pointer", accentColor: "#2563eb" }}
+                              />
+                              <span>★ Set as Primary Contact Person (syncs directly to Profile tab)</span>
+                            </label>
+                          );
+                        })()}
 
                         <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: "16px", marginTop: "auto", display: "flex", justifyContent: "flex-end", gap: "12px" }}>
                           <button
@@ -3328,14 +3535,33 @@ export function BuyersPage() {
                 <label style={{ fontSize: "12px", fontWeight: 600, color: "#475569", display: "block", marginBottom: "4px" }}>Buyer Type</label>
                 <SearchableFilterDropdown
                   value={buyerTypeFilter || null}
-                  onChange={(_val, lbl) => {
+                  onChange={(val) => {
                     setCurrentPage(1);
-                    setBuyerTypeFilter(lbl ? lbl.toLowerCase() : "");
+                    setBuyerTypeFilter(val || "");
                   }}
                   placeholder="All"
                   allLabel="All"
-                  fetchOptions={searchFetcher("/masters/buyer-types")}
-                  fetchLabelForValue={fetchNameLabel("/masters/buyer-types")}
+                  fetchOptions={async (term) => {
+                    const q = term.trim().toLowerCase();
+                    let items = buyerTypes.items;
+                    if (items.length === 0 && !buyerTypes.loaded) {
+                      try {
+                        const { data } = await apiGet<{ id: string; name: string }[]>(
+                          "/masters/buyer-types" + toQueryString({ page: 1, page_size: 250, sort_order: "asc", status: "active" })
+                        );
+                        items = data || [];
+                      } catch {
+                        items = [];
+                      }
+                    }
+                    return items
+                      .filter((bt) => !q || bt.name.toLowerCase().includes(q))
+                      .map((bt) => ({ value: bt.name.toLowerCase(), label: bt.name }));
+                  }}
+                  fetchLabelForValue={async (val) => {
+                    const match = buyerTypes.items.find((bt) => bt.name.toLowerCase() === val.toLowerCase());
+                    return match ? match.name : val.toUpperCase();
+                  }}
                 />
               </div>
               <div>
@@ -3743,7 +3969,7 @@ export function BuyersPage() {
                   </tr>
                 ) : (
                   sortedRows.map((r, rowIndex) => {
-                    const countryName = countries.items.find((c) => c.id === r.country_id)?.name || "—";
+                    const countryName = countryNameMap.get(r.country_id) || "—";
                     const isExisting = r.current_status === "existing";
                     const isPotentialYes = r.potential === "yes";
                     const cannotDelete = isExisting || isPotentialYes;
@@ -3786,12 +4012,12 @@ export function BuyersPage() {
                       4: (
                         <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                           <div>
-                            {renderChips(r.category_ids, categories.items, "Product Categories", categoryNamesFallback.items, "🏷️", "215px", 2, true)}
+                            {renderChips(r.category_ids, categoryNameMap, "Product Categories", "🏷️", "215px", 2, true)}
                           </div>
                           {r.sub_category_ids && r.sub_category_ids.length > 0 && (
                             <div style={{ display: "flex", alignItems: "flex-start", gap: "3px" }}>
                               <span style={{ color: "#475569", fontSize: "13px", userSelect: "none", fontWeight: 800, lineHeight: 1.2, marginTop: "1px" }}>↳</span>
-                              {renderChips(r.sub_category_ids, subCategories.items, "Product Sub-Categories", subCategoryNamesFallback.items, "📁", "200px", 2, true)}
+                              {renderChips(r.sub_category_ids, subCategoryNameMap, "Product Sub-Categories", "📁", "200px", 2, true)}
                             </div>
                           )}
                         </div>
@@ -3801,6 +4027,8 @@ export function BuyersPage() {
                         <select
                           className="inline-select"
                           value={r.current_status || ""}
+                          disabled={isExisting}
+                          title={isExisting ? "Status is locked once set to Existing" : undefined}
                           onChange={(e) =>
                             handleInlineUpdate(r.id, `/buyers/${r.id}/current-status`, {
                               current_status: e.target.value || null,
@@ -3812,13 +4040,13 @@ export function BuyersPage() {
                             fontSize: "12px",
                             fontWeight: 600,
                             border: "1px solid #cbd5e1",
-                            background: r.current_status === "existing" ? "#dcfce7" : "#fef9c3",
-                            color: r.current_status === "existing" ? "#15803d" : "#854d0e",
-                            cursor: "pointer",
+                            background: isExisting ? "#dcfce7" : "#fef9c3",
+                            color: isExisting ? "#15803d" : "#854d0e",
+                            cursor: isExisting ? "not-allowed" : "pointer",
                           }}
                         >
-                          <option value="">SELECT</option>
-                          {r.current_status !== "existing" && <option value="new">NEW</option>}
+                          {!isExisting && <option value="">SELECT</option>}
+                          {!isExisting && <option value="new">NEW</option>}
                           <option value="existing">EXISTING</option>
                         </select>
                       ) : (
@@ -4043,16 +4271,16 @@ export function BuyersPage() {
                     { label: "Company Name", value: detailBuyer.company_name, fullWidth: true },
                     { label: "Buyer Type", value: detailBuyer.buyer_type ? detailBuyer.buyer_type.toUpperCase() : "—" },
                     { label: "Tax ID (TIN / GST)", value: detailBuyer.tax_id_number || "—" },
-                    { label: "Country", value: countries.items.find((c) => c.id === detailBuyer.country_id)?.name || "—" },
-                    { label: "State / Province", value: states.items.find((s) => s.id === detailBuyer.state_id)?.name || "—" },
+                    { label: "Country", value: countryNameMap.get(detailBuyer.country_id) || "—" },
+                    { label: "State / Province", value: (detailBuyer.state_id && stateNameMap.get(detailBuyer.state_id)) || "—" },
                     { label: "City", value: detailBuyer.city || "—", fullWidth: true },
                     {
                       label: "Product Categories",
-                      value: renderChips(detailBuyer.category_ids, categories.items, "Product Categories", categoryNamesFallback.items, "🏷️", "240px"),
+                      value: renderChips(detailBuyer.category_ids, categoryNameMap, "Product Categories", "🏷️", "240px"),
                     },
                     {
                       label: "Product Sub-Categories",
-                      value: renderChips(detailBuyer.sub_category_ids, subCategories.items, "Product Sub-Categories", subCategoryNamesFallback.items, "📂", "240px"),
+                      value: renderChips(detailBuyer.sub_category_ids, subCategoryNameMap, "Product Sub-Categories", "📂", "240px"),
                     },
                     { label: "Currently Buying From", value: detailBuyer.currently_buying_from || "—", fullWidth: true },
                     { label: "Product Range (Manufactured / Supplied)", value: detailBuyer.product_range || "—", fullWidth: true },
@@ -4136,14 +4364,14 @@ export function BuyersPage() {
                         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
                           {detailBuyer.website.split(",").map((rawUrl, idx) => {
                             const clean = rawUrl.trim();
-                            if (!clean) return null;
-                            const href = clean.startsWith("http") ? clean : `https://${clean}`;
+                            const href = safeExternalUrl(clean);
+                            if (!href) return null;
                             return (
                               <a
                                 key={idx}
                                 href={href}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 style={{
                                   color: "#0369a1",
                                   background: "#e0f2fe",
@@ -4180,8 +4408,8 @@ export function BuyersPage() {
                 <DetailFieldGrid
                   columns={3}
                   fields={[
-                    { label: "Country", value: countries.items.find((c) => c.id === detailBuyer.country_id)?.name || "—" },
-                    { label: "State / Province", value: states.items.find((s) => s.id === detailBuyer.state_id)?.name || "—" },
+                    { label: "Country", value: countryNameMap.get(detailBuyer.country_id) || "—" },
+                    { label: "State / Province", value: (detailBuyer.state_id && stateNameMap.get(detailBuyer.state_id)) || "—" },
                     { label: "City", value: detailBuyer.city || "—" },
                     { label: "Full Postal Address", value: detailBuyer.address || "—", fullWidth: true },
                   ]}
@@ -4362,6 +4590,7 @@ export function BuyersPage() {
           onRestored={async () => {
             setTrashConflict(null);
             setModalMode(null);
+            buyerListCache.clear();
             reload();
           }}
         />
