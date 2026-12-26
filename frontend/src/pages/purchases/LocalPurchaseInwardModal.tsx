@@ -82,9 +82,9 @@ export function LocalPurchaseInwardModal({
       setPurchase(p);
       setMovementDate(new Date().toISOString().slice(0, 10));
       setInwardRemarks(`Inward receipt from invoice ${p.invoice_no}`);
-      if (p.consignment_code) {
-        setContainerNo(p.consignment_code);
-      }
+      setContainerNo(p.consignment_code || "");
+      setVehicleNo("");
+      setTransporterName("");
       const rows: InwardItemRow[] = (p.items || []).map((it) => {
         const qty = Number(it.quantity) || 0;
         return {
@@ -429,9 +429,8 @@ export function LocalPurchaseInwardModal({
                                 min="0"
                                 max={row.expected_quantity}
                                 step="any"
-                                required
                                 placeholder="0"
-                                value={row.quantity === 0 || row.quantity === "" ? "" : row.quantity}
+                                value={row.quantity === "" ? "" : row.quantity}
                                 onFocus={(e) => e.target.select()}
                                 onChange={(e) => {
                                   const val = e.target.value;

@@ -289,6 +289,35 @@ export function SearchableDropdown({
     inputValue.trim() !== "" &&
     !options.some((o) => o.label.toLowerCase() === inputValue.trim().toLowerCase());
 
+  const mergedInputStyle: React.CSSProperties = (() => {
+    const baseStyle: React.CSSProperties = { ...(inputStyle || {}) };
+    const rightPad = !disabled && inputValue ? "56px" : "30px";
+    if (baseStyle.padding !== undefined) {
+      const parts = String(baseStyle.padding).trim().split(/\s+/);
+      const top = parts[0];
+      const bottom = parts[2] ?? parts[0];
+      const left = parts[3] ?? parts[1] ?? parts[0];
+      delete baseStyle.padding;
+      baseStyle.paddingTop = baseStyle.paddingTop ?? top;
+      baseStyle.paddingBottom = baseStyle.paddingBottom ?? bottom;
+      baseStyle.paddingLeft = baseStyle.paddingLeft ?? left;
+    }
+    return {
+      ...baseStyle,
+      paddingRight: baseStyle.paddingRight ?? rightPad,
+      ...(hasError ? { border: "1.5px solid #ef4444", boxShadow: "0 0 0 3px rgba(239, 68, 68, 0.15)" } : {}),
+      ...(disabled
+        ? {
+            background: "#f8fafc",
+            cursor: "not-allowed",
+            opacity: 0.75,
+            color: "#94a3b8",
+            borderColor: "#e2e8f0",
+          }
+        : {}),
+    };
+  })();
+
   return (
     <div className="sd-wrap" style={{ position: "relative", zIndex: open ? 100 : 1 }}>
       <input
@@ -297,22 +326,7 @@ export function SearchableDropdown({
         id={id}
         disabled={disabled}
         className={`sd-input ${hasError ? "input-error" : ""}`.trim()}
-        style={{
-          border: hasError ? "1.5px solid #ef4444" : undefined,
-          boxShadow: hasError ? "0 0 0 3px rgba(239, 68, 68, 0.15)" : undefined,
-          paddingRight: !disabled && inputValue ? "56px" : "30px",
-          ...inputStyle,
-          ...(hasError ? { border: "1.5px solid #ef4444", boxShadow: "0 0 0 3px rgba(239, 68, 68, 0.15)" } : {}),
-          ...(disabled
-            ? {
-                background: "#f8fafc",
-                cursor: "not-allowed",
-                opacity: 0.75,
-                color: "#94a3b8",
-                borderColor: "#e2e8f0",
-              }
-            : {}),
-        }}
+        style={mergedInputStyle}
         placeholder={placeholder || "Search..."}
         autoComplete="off"
         value={inputValue}

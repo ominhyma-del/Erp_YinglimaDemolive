@@ -76,6 +76,8 @@ class StockMovementService:
         data: StockMovementCreate,
         created_by_id: uuid.UUID | None = None,
         created_by_name: str | None = None,
+        *,
+        auto_commit: bool = True,
     ) -> StockMovement:
         if not data.items:
             raise BadRequestException("Stock movement must contain at least one line item.")
@@ -184,8 +186,11 @@ class StockMovementService:
         movement.total_items_count = len(movement.items)
 
         self.session.add(movement)
-        await self.session.commit()
-        await self.session.refresh(movement)
+        if auto_commit:
+            await self.session.commit()
+            await self.session.refresh(movement)
+        else:
+            await self.session.flush()
         return movement
 
     async def _unlink_source_document(self, movement: StockMovement) -> None:

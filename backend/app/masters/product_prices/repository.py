@@ -67,11 +67,15 @@ class ProductPriceRepository:
 
         if has_price is True:
             filter_clauses.append(
-                "EXISTS (SELECT 1 FROM supplier_product_links spl WHERE spl.product_id = p.id AND spl.unit_price IS NOT NULL)"
+                "EXISTS (SELECT 1 FROM supplier_product_links spl "
+                "JOIN suppliers s ON s.id = spl.supplier_id AND s.deleted_at IS NULL "
+                "WHERE spl.product_id = p.id AND spl.unit_price IS NOT NULL)"
             )
         elif has_price is False:
             filter_clauses.append(
-                "NOT EXISTS (SELECT 1 FROM supplier_product_links spl WHERE spl.product_id = p.id AND spl.unit_price IS NOT NULL)"
+                "NOT EXISTS (SELECT 1 FROM supplier_product_links spl "
+                "JOIN suppliers s ON s.id = spl.supplier_id AND s.deleted_at IS NULL "
+                "WHERE spl.product_id = p.id AND spl.unit_price IS NOT NULL)"
             )
 
         if search and search.strip():
@@ -676,11 +680,11 @@ class ProductPriceRepository:
                 prod.product_name,
                 prod.product_name_tally,
                 prod.uom_code,
-                COALESCE((SELECT json_agg(row_to_json(inv)) FROM inv), '[]'::json) AS invoices_json,
-                COALESCE((SELECT json_agg(row_to_json(quo)) FROM quo), '[]'::json) AS quotes_json,
-                COALESCE((SELECT json_agg(row_to_json(cat)) FROM cat), '[]'::json) AS catalogs_json,
-                COALESCE((SELECT json_agg(row_to_json(so)) FROM so), '[]'::json) AS sales_orders_json,
-                COALESCE((SELECT json_agg(row_to_json(inq)) FROM inq), '[]'::json) AS inquiries_json
+                COALESCE((SELECT json_agg(row_to_json(inv) ORDER BY inv.record_date DESC) FROM inv), '[]'::json) AS invoices_json,
+                COALESCE((SELECT json_agg(row_to_json(quo) ORDER BY quo.record_date DESC) FROM quo), '[]'::json) AS quotes_json,
+                COALESCE((SELECT json_agg(row_to_json(cat) ORDER BY cat.record_date DESC) FROM cat), '[]'::json) AS catalogs_json,
+                COALESCE((SELECT json_agg(row_to_json(so) ORDER BY so.record_date DESC) FROM so), '[]'::json) AS sales_orders_json,
+                COALESCE((SELECT json_agg(row_to_json(inq) ORDER BY inq.record_date DESC) FROM inq), '[]'::json) AS inquiries_json
             FROM prod;
         """)
         prod_res = await self.session.execute(combined_query, {"product_id": str(product_id)})
@@ -736,7 +740,8 @@ class ProductPriceRepository:
         if latest_purchase and latest_sale and latest_purchase_usd and latest_sales_usd and latest_sales_usd > 0:
             estimated_margin_pct = round(((latest_sales_usd - latest_purchase_usd) / latest_sales_usd) * 100, 2)
             if latest_purchase.get("currency") == latest_sale.get("currency"):
-                profit_per_unit = round(float(latest_sale["unit_rate"]) - float(latest_purchase["unit_rate"]), 2)
+                effective_purchase_rate = float(latest_purchase.get("unit_landing_rate") or latest_purchase["unit_rate"])
+                profit_per_unit = round(float(latest_sale["unit_rate"]) - effective_purchase_rate, 2)
                 profit_curr = latest_sale.get("currency")
             else:
                 profit_per_unit = round(latest_sales_usd - latest_purchase_usd, 2)

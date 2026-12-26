@@ -204,7 +204,11 @@ export function SaleProcessListPage() {
   // Fetch Sale Orders
   const fetchOrders = useCallback(async () => {
     const cached = getSaleOrdersListCache(listCacheKey);
-    if (!cached) {
+    if (cached) {
+      setOrders(cached.items);
+      setTotal(cached.total);
+      setLoading(false);
+    } else {
       setLoading(true);
     }
     try {
@@ -1237,7 +1241,7 @@ export function SaleProcessListPage() {
                             </a>
                           </div>
                         ) : (order.status === "confirmed" || order.status === "sales_confirmed" || order.status === "admin_approved") ? (
-                          <Can permission="sale_process.update">
+                          <Can permission="sale_process.approve">
                             <div style={{ marginTop: "4px" }}>
                               <button
                                 type="button"

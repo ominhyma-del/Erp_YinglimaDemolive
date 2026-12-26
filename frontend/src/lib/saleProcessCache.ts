@@ -116,7 +116,8 @@ export function updateSaleOrderInCache(updated: SaleOrder, tradeDetails?: any) {
     timestamp: Date.now(),
   });
 
-  // 2. Update all cached list views that contain this item
+  // 2. Update cached list views that already contain this item
+  // (never unshift into unrelated status/buyer/search caches)
   for (const [, entry] of listCache.entries()) {
     const idx = entry.items.findIndex((it) => it.id === updated.id);
     if (idx !== -1) {
@@ -125,12 +126,6 @@ export function updateSaleOrderInCache(updated: SaleOrder, tradeDetails?: any) {
         ...updated,
         item_count: Array.isArray(updated.items) ? updated.items.length : entry.items[idx].item_count,
       };
-    } else {
-      entry.items.unshift({
-        ...updated,
-        item_count: Array.isArray(updated.items) ? updated.items.length : 0,
-      });
-      entry.total += 1;
     }
   }
 }

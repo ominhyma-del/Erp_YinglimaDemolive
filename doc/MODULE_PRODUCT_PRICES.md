@@ -3,7 +3,7 @@
 **System:** Yinglima_ERP  
 **Module:** Inventory — Product Prices (`/inventory/product-prices`)  
 **Status:** Active / Production Ready  
-**Last Updated:** 2026-11-18  
+**Last Updated:** 2026-12-22  
 
 ---
 
@@ -109,3 +109,12 @@ In industrial procurement and international trade, **the cheapest supplier is NO
 
 - **Import File Validation (`AUD-040` — `masters/product_prices/routes.py`):**
   - Applied unified upload size, extension, and magic-byte validation before reading uploaded spreadsheet/CSV files into memory.
+
+---
+
+## 6. Filtering, Cache, Trade History & Ordering Alignment Fixes (2026-12-22)
+- **Strict Section 5.5 Optimistic UI Alignment (`ProductPrices.tsx`):** Fixed both quote-assignment handlers (`handleAddSubTableQuote` & `handleSaveAssignModal`) so optimistic updates only replace `primary_link_id` when **Preferred** is explicitly checked or the product had no prior quote — never auto-switching based on raw `price <= best_price`.
+- **`Priced Items Only` Soft-Deleted Supplier Guard (`masters/product_prices/repository.py`):** Joined `suppliers s ON s.id = spl.supplier_id AND s.deleted_at IS NULL` in both `has_price=True` and `has_price=False` filters so deleted suppliers never leak unpriced rows into `Priced Items Only`.
+- **User-Scoped Default Cache & Race Guard (`ProductPrices.tsx`):** Scoped `productPriceListCache` per user, restricted `"default"` cache writes/reads strictly to unfiltered Page 1 queries, cleared cache on `saveInlinePrice`, and added `fetchPricesSeqRef` against out-of-order filter/page responses.
+- **Trade History Margin Consistency & Deterministic Ordering (`masters/product_prices/repository.py`):** Computed same-currency `profit_per_unit` using `unit_landing_rate or unit_rate` (matching `estimated_margin_percent`) and added explicit `ORDER BY record_date DESC` inside each `json_agg(...)` aggregation.
+

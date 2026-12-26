@@ -1119,6 +1119,12 @@ Manage complete vendor team directory:
 
 - [ ] Click on a product card in `/product-gallery` and confirm the Lightbox Carousel opens with full-resolution photo preview, zoom controls, and next/prev navigation.
 
+- [ ] **Product Gallery Supplier Photo Deletion Preserves Folder Links:** Delete a supplier visit photo from `/product-gallery` on a supplier that also has an inspection folder link, and verify the folder link remains intact.
+
+- [ ] **Product Master Search, CBM & Multi-Image Upload:** Search Product Master by Supplier brand or specification and verify results appear and user column sorting still works; edit product photos/remarks and verify manual CBM is preserved; upload multiple images (including a `>5MB` file) and verify valid images replace their own slots with storage URLs without overwriting earlier uploads.
+
+- [ ] **Product Prices Ordering, Priced Filter & Trade History:** Add a cheaper quote from a second supplier (without checking Preferred) and verify the main row keeps the Preferred / first-added supplier (per `MODULE_PRODUCT_PRICES.md` Section 5.5); filter by `Priced Items Only` and verify zero unpriced rows appear; open Trade History and verify margin % and profit/unit align consistently.
+
 
 
 ---
@@ -2055,6 +2061,14 @@ Manage complete vendor team directory:
   - Verify the `RECEIVED *` column automatically adjusts from `25` down to `15` (`quantity = expected - damaged`).
   - Click into the input again: verify the value `10` is automatically highlighted via `onFocus` auto-select.
   - Type `5`: verify the value replaces `10` with `5`, and `RECEIVED` adjusts to `20`.
+
+- [ ] **TC-LP-16: Private Supabase Bill On-Demand Signed URL, Inwarded PO Guards & CSV Export:**
+
+  - Open any Local Purchase with an attached Supabase bill (List `📥 Bill`, Detail Modal `📥 Download Bill`, or Edit Form `📄 View / Download Bill`) &rarr; verify `GET /api/v1/purchases/local/{id}/bill-url` returns a fresh signed URL and opens/downloads the document without expired-token errors.
+  - Verify `📦 Mark as Inward (Stock In)` in the 3-dot menu is shown only for `Confirmed` POs (never `Pending` or `Cancelled`), and submitting `0` received (100% damaged) succeeds and records `0` accepted quantity.
+  - Verify `✏️ Edit` is hidden on `Inwarded` POs (and backend rejects financial/item edits on `Inwarded` POs while still permitting `bill_file_url`/`remarks` updates).
+  - Open an existing PO in Edit mode &rarr; verify Card 3 Product Search lists the consignment's planned products cleanly, and verify `GET /purchases/local/export?format=csv` downloads a real `.csv` file.
+
 - [ ] **TC-SYS-01: System-Wide Master Data 0ms Instant Edit Modal & Navigation Caching:**
 
   - Navigate to `/masters/products` (or Brands, Categories, HSN, UOM, Cities, etc.).
@@ -2805,6 +2819,13 @@ Manage complete vendor team directory:
     - Verify that the combobox text cleanly truncates with an ellipsis (...) if the column track narrows, and hover tooltip reveals the complete metadata string.
 
     - Verify that zooming between 90%, 100%, 110%, and 125% retains smooth responsive wrapping without card spillover.
+
+- [ ] **TC-SP-12: Packing List Carton Weights, Strict Zero-Fallback, Dynamic VAT & Workflow Alignment:**
+
+  - Create a Sale Order with a product having `packaging_quantity = 98`, `packaging_gross_weight = 56 kg`, and `quantity = 196` &rarr; open **Packing List** tab and verify `Packages = 2` and `Gr. Weight = 112.00 kg` (carton weight × packages, NOT `196 × 56`).
+  - Include an unpurchased item (no Confirmed/Inwarded Local Purchase) &rarr; verify **Commercial Invoice (16-Col)** keeps `Unit Price (RMB) Incl VAT = ¥0.00`, `Excl VAT = ¥0.00`, and `Supplier = —` (Strict Zero-Fallback).
+  - Export **16-Col Internal Excel** for an order with `0%` VAT or `0` total CBM &rarr; verify zero `#DIV/0!` errors in `L13` / freight columns and exact dynamic VAT divisor (`=H.../1.0` for 0% VAT, `=H.../1.13` for 13% VAT).
+  - Open **Sale Process Detail Modal** &rarr; verify workflow buttons match `Pending → Confirmed → Dispatched → LR` (`✅ Confirm Order`, `↩️ Revert to Pending`, `📤 Outward / Dispatch Stock`, `📄 LR Received / Complete`, `✕ Cancel Order` hidden on `Dispatched`/`LR`), all gated by `sale_process.approve`, and verify Print 16-Col CI displays actual `freight_unit_usd`.
 
 
 

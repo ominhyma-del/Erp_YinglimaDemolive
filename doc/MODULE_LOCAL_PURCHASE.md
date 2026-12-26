@@ -264,3 +264,19 @@ When touching this module, always verify the following:
   - Blocked spoofing `Inwarded` status during create or `PUT` updates.
   - Blocked deleting Local Purchases already in `Inwarded` status.
   - Added dialect-safe row locking on `inward_purchase()` to prevent concurrent double-inwarding.
+
+---
+
+## Doc-Driven Audit & Reliability Hardening (2026-12-25)
+
+- **On-Demand Fresh Signed URLs for Private Supabase Bills (`purchases/local/routes.py`, `purchases/local/service.py`, `localPurchaseCache.ts`, `LocalPurchases.tsx`, `LocalPurchaseDetailModal.tsx`, `LocalPurchaseForm.tsx`):**
+  - Added `GET /api/v1/purchases/local/{purchase_id}/bill-url` (`local_purchase.view`) which extracts the `purchase-bills` object key from the stored Supabase URL and generates a fresh 1-hour signed URL via `create_signed_url("purchase-bills", object_name, expires_in=3600)` so private bills never expire after 7 days (works retroactively for all existing records too).
+  - Updated all View/Download Bill buttons across List, Detail Modal, and Edit Form to open via `openFreshLocalPurchaseBill()`, and stripped `?token=...` + UUID prefixes from the Edit form's attached filename badge.
+- **Atomic Inward Commit, Short-Shipment `0` Quantity & Status Guard (`stock/service.py`, `purchases/local/service.py`, `purchases/local/schemas.py`, `LocalPurchaseInwardModal.tsx`):**
+  - Added `auto_commit: bool = True` to `StockMovementService.create_movement()` and passed `auto_commit=False` from `inward_purchase()` so stock ledger updates and PO status linkage commit atomically in a single transaction.
+  - Enforced `purchase.status == "Confirmed"` before inwarding (blocking `Pending`/`Cancelled` POs on both backend and UI 3-dot menu).
+  - Fixed `accepted_qty` when `quantity == 0` (100% damaged / short-shipped items now record `0.0` instead of inflating to `expected_quantity`), removed `required` from the `Received *` input when `0`, and unconditionally reset `containerNo`/`vehicleNo`/`transporterName` in `LocalPurchaseInwardModal`.
+- **Inwarded/Paid PO Guards, Edit-Mode Search, CSV Export & Cache Integrity (`purchases/local/service.py`, `routes.py`, `schemas.py`, `masters/products/repository.py`, `LocalPurchaseForm.tsx`, `LocalPurchaseDetailModal.tsx`, `localPurchaseCache.ts`):**
+  - Blocked mutating items, supplier, totals, expenses, or status on `Inwarded` POs (still allows attaching `bill_file_url` or updating `remarks`), hid Edit buttons on `Inwarded` POs, blocked reverting/deleting POs with recorded Finance payments, enforced invoice reconciliation (`diff > 0.05`) even on header-only edits, validated changed `supplier_id`, and added `ge=0` bounds on `LocalPurchaseUpdate` / `LocalPurchaseInwardItem`.
+  - Returned `"product_id": None` instead of a random UUID in `get_planning_items` for unmatched items (preventing FK 500s); excluded soft-deleted POs from `ProductRepository.is_referenced()`.
+  - Implemented real UTF-8 BOM CSV export when `GET /purchases/local/export?format=csv` is requested; loaded `consignmentRawItems` in Edit mode so Card 3 Product Search works when editing; and prevented `updateLocalPurchaseInCache` from unshifting records into unrelated filter caches.

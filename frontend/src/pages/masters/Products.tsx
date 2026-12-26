@@ -688,6 +688,8 @@ export function ProductsPage() {
 
   const [drawerProduct, setDrawerProduct] = useState<Product | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const drawerReqSeqRef = useRef(0);
+  const latestFormImagesRef = useRef<string[]>([]);
   const masterHandleRef = useState<{ current: MasterPageHandle | null }>(() => ({
     current: null,
   }))[0];
@@ -702,6 +704,7 @@ export function ProductsPage() {
 
   /** Fetches the product fresh and opens the detail drawer, matching openProductDetailView() in the source. */
   async function openProductDetailView(productId: string, initialProduct?: Product) {
+    const seq = ++drawerReqSeqRef.current;
     setSelectedImageIndex(0);
     setZoomImage(null);
     if (initialProduct) {
@@ -713,13 +716,17 @@ export function ProductsPage() {
     }
     try {
       const { data } = await apiGet<Product>(`/masters/products/${productId}`);
-      setDrawerProduct(data);
+      if (drawerReqSeqRef.current === seq) {
+        setDrawerProduct(data);
+      }
     } catch (err) {
-      if (!initialProduct) {
+      if (drawerReqSeqRef.current === seq && !initialProduct) {
         alert(`Failed to load product detail: ${err instanceof Error ? err.message : String(err)}`);
       }
     } finally {
-      setDrawerLoading(false);
+      if (drawerReqSeqRef.current === seq) {
+        setDrawerLoading(false);
+      }
     }
   }
 
@@ -728,6 +735,7 @@ export function ProductsPage() {
   const activeFetchProductIdRef = useRef<string | null>(null);
 
   const handleCloseDrawer = useCallback(() => {
+    drawerReqSeqRef.current += 1;
     setDrawerProduct(null);
     setDrawerLoading(false);
     setZoomImage(null);
@@ -1657,6 +1665,10 @@ export function ProductsPage() {
                         </div>
                       ))}
 
+                      {(() => {
+                        latestFormImagesRef.current = imageList;
+                        return null;
+                      })()}
                       {imageList.length < 5 && (
                         <div>
                           <input
@@ -1669,7 +1681,8 @@ export function ProductsPage() {
                               const rawFiles = Array.from(e.target.files || []);
                               if (rawFiles.length === 0) return;
 
-                              const availableSlots = 5 - imageList.length;
+                              const currentBase = latestFormImagesRef.current;
+                              const availableSlots = 5 - currentBase.length;
                               if (availableSlots <= 0) {
                                 alert("Maximum limit of 5 images per product reached.");
                                 e.target.value = "";
@@ -1680,10 +1693,10 @@ export function ProductsPage() {
                                 alert(`You selected ${rawFiles.length} images, but only ${availableSlots} more image(s) can be added (max 5 total).`);
                               }
 
-                              const filesToProcess = rawFiles.slice(0, availableSlots);
-                              const newBase64s: string[] = [];
+                              const candidateFiles = rawFiles.slice(0, availableSlots);
+                              const validItems: Array<{ file: File; base64: string }> = [];
 
-                              for (const file of filesToProcess) {
+                              for (const file of candidateFiles) {
                                 if (file.size > 5 * 1024 * 1024) {
                                   alert(`File "${file.name}" exceeds 5MB size limit and was skipped.`);
                                   continue;
@@ -1696,33 +1709,31 @@ export function ProductsPage() {
                                 });
 
                                 if (base64Data) {
-                                  newBase64s.push(base64Data);
+                                  validItems.push({ file, base64: base64Data });
                                 }
                               }
 
-                              if (newBase64s.length > 0) {
-                                const combinedList = [...imageList, ...newBase64s];
+                              if (validItems.length > 0) {
+                                const combinedList = [...latestFormImagesRef.current, ...validItems.map((v) => v.base64)];
+                                latestFormImagesRef.current = combinedList;
                                 set("images_json", JSON.stringify(combinedList));
-                                set("image_url", combinedList[0]);
+                                set("image_url", combinedList[0] || "");
 
-                                // Upload files to server in background and replace base64 with server URLs if successful
-                                filesToProcess.forEach((file, idx) => {
-                                  const base64Str = newBase64s[idx];
-                                  if (!base64Str) return;
-
+                                // Upload valid files in background, swapping only the matching base64 slot on latest state
+                                validItems.forEach(({ file, base64 }) => {
                                   const formData = new FormData();
                                   formData.append("file", file);
                                   apiPostMultipart<{ url: string }>("/masters/products/upload-image", formData)
                                     .then((res) => {
                                       if (res.data?.url) {
                                         const serverUrl = res.data.url;
-                                        // Read latest image list and swap matching base64
-                                        const currentList: string[] = [...combinedList];
-                                        const matchIdx = currentList.indexOf(base64Str);
+                                        const latest = [...latestFormImagesRef.current];
+                                        const matchIdx = latest.indexOf(base64);
                                         if (matchIdx !== -1) {
-                                          currentList[matchIdx] = serverUrl;
-                                          set("images_json", JSON.stringify(currentList));
-                                          set("image_url", currentList[0]);
+                                          latest[matchIdx] = serverUrl;
+                                          latestFormImagesRef.current = latest;
+                                          set("images_json", JSON.stringify(latest));
+                                          set("image_url", latest[0] || "");
                                         }
                                       }
                                     })

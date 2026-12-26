@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime, timezone
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -43,12 +43,23 @@ class SaleRepository:
 
         prefix = f"SO-YLM/{start_yr:02d}-{end_yr:02d}/"
 
-        q = select(func.count(SaleOrder.id)).where(
+        # Serialize numbering per financial year on Postgres to prevent race collisions
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            lock_key = 920_000 + (start_yr * 100) + end_yr
+            await self.session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+        q = select(SaleOrder.order_no).where(
             SaleOrder.order_no.like(f"{prefix}%")
         )
         res = await self.session.execute(q)
-        count = (res.scalar() or 0) + 1
-        return f"{prefix}{count:04d}"
+        max_seq = 0
+        for (existing_no,) in res.all():
+            if not existing_no:
+                continue
+            tail = existing_no[len(prefix):]
+            if tail.isdigit():
+                max_seq = max(max_seq, int(tail))
+        return f"{prefix}{max_seq + 1:04d}"
 
     async def get_by_id(self, order_id: uuid.UUID) -> SaleOrder | None:
         q = (

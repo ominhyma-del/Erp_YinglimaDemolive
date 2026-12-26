@@ -45,6 +45,7 @@ class ProductRepository(BaseRepository[Product]):
         from app.masters.product_sub_categories.models import ProductSubCategory
         from app.masters.brands.models import Brand
         from app.masters.hsn.models import HsnCode
+        from app.masters.uom.models import UnitOfMeasurement
         from app.suppliers.models import Supplier, SupplierProductLink
 
         direct_columns = [
@@ -95,19 +96,33 @@ class ProductRepository(BaseRepository[Product]):
             )
         )
 
-        # 5. Primary Supplier
+        # 5. Linked UOM (Name / Code / Short Name)
+        conditions.append(
+            exists().where(
+                UnitOfMeasurement.id == Product.uom_id,
+                or_(
+                    UnitOfMeasurement.name.ilike(pattern),
+                    UnitOfMeasurement.code.ilike(pattern),
+                    UnitOfMeasurement.short_name.ilike(pattern),
+                ),
+            )
+        )
+
+        # 6. Primary Supplier (active / non-deleted)
         conditions.append(
             exists().where(
                 Supplier.id == Product.supplier_id,
+                Supplier.deleted_at.is_(None),
                 or_(Supplier.company_name.ilike(pattern), Supplier.brand_description.ilike(pattern)),
             )
         )
 
-        # 6. Secondary Quoting Suppliers
+        # 7. Secondary Quoting Suppliers (active / non-deleted)
         conditions.append(
             exists().where(
                 SupplierProductLink.product_id == Product.id,
                 Supplier.id == SupplierProductLink.supplier_id,
+                Supplier.deleted_at.is_(None),
                 or_(Supplier.company_name.ilike(pattern), Supplier.brand_description.ilike(pattern)),
             )
         )
@@ -239,94 +254,6 @@ class ProductRepository(BaseRepository[Product]):
                 setattr(product, "_planning_supplier_name", info[0])
                 setattr(product, "_planning_supplier_city", info[1])
 
-    def _apply_search(self, stmt, term: str | None):
-        """
-        Apply a flexible, space-normalized case-insensitive search across searchable_fields.
-
-        Two conditions per field on purpose: the plain ``ILIKE`` (matches
-        the base class's behavior, accelerated by a plain trigram GIN
-        index per field) plus a space/hyphen-normalized ``LIKE`` against
-        ``lower(replace(replace(col, ' ', ''), '-', ''))`` (accelerated by
-        a separate trigram GIN index built on that SAME expression -- see
-        the ``add_trgm_search_indexes`` migration's expression indexes for
-        ``products``). Postgres can only use a trigram index that matches
-        the exact expression queried, so the normalized search needed its
-        own expression index, not just the five plain-column ones.
-        """
-        if not term:
-            return stmt
-
-        from sqlalchemy import case, exists, func, or_
-        from app.masters.brands.models import Brand
-        from app.masters.hsn.models import HsnCode
-        from app.masters.product_categories.models import ProductCategory
-        from app.masters.product_sub_categories.models import ProductSubCategory
-        from app.masters.uom.models import UnitOfMeasurement
-
-        clean_term = term.replace(" ", "").replace("-", "").lower()
-        pattern = f"%{term}%"
-        clean_pattern = f"%{clean_term}%"
-
-        conditions = []
-        for field in ("product_code", "product_name", "product_name_tally", "product_name_invoice", "barcode", "description", "origin", "packaging"):
-            if hasattr(self.model, field):
-                col = getattr(self.model, field)
-                conditions.append(col.ilike(pattern))
-                normalized_col = func.lower(func.replace(func.replace(col, " ", ""), "-", ""))
-                conditions.append(normalized_col.like(clean_pattern))
-
-        # Linked Category
-        conditions.append(
-            exists().where(
-                ProductCategory.id == Product.category_id,
-                or_(ProductCategory.name.ilike(pattern), ProductCategory.code.ilike(pattern)),
-            )
-        )
-
-        # Linked Sub-Category
-        conditions.append(
-            exists().where(
-                ProductSubCategory.id == Product.sub_category_id,
-                or_(ProductSubCategory.name.ilike(pattern), ProductSubCategory.code.ilike(pattern)),
-            )
-        )
-
-        # Linked Brand
-        conditions.append(
-            exists().where(
-                Brand.id == Product.brand_id,
-                or_(Brand.name.ilike(pattern), Brand.code.ilike(pattern)),
-            )
-        )
-
-        # Linked HSN
-        conditions.append(
-            exists().where(
-                HsnCode.id == Product.hsn_id,
-                or_(HsnCode.code.ilike(pattern), HsnCode.description.ilike(pattern)),
-            )
-        )
-
-        # Linked UOM
-        conditions.append(
-            exists().where(
-                UnitOfMeasurement.id == Product.uom_id,
-                or_(UnitOfMeasurement.name.ilike(pattern), UnitOfMeasurement.code.ilike(pattern), UnitOfMeasurement.short_name.ilike(pattern)),
-            )
-        )
-
-        # Priority relevance ranking: direct name/code prefix > substring > linked masters > hidden specs
-        relevance_rank = case(
-            (Product.product_name_tally.ilike(f"{term}%"), 1),
-            (Product.product_code.ilike(f"{term}%"), 2),
-            (Product.product_name_tally.ilike(pattern), 3),
-            (Product.product_name.ilike(pattern), 4),
-            (Product.product_code.ilike(pattern), 5),
-            else_=10,
-        )
-
-        return stmt.where(or_(*conditions)).order_by(relevance_rank)
-
     async def get_by_code(self, product_code: str) -> Product | None:
         """Fetch a product by its unique code."""
         stmt = self._base_select().where(Product.product_code == product_code)
@@ -353,20 +280,31 @@ class ProductRepository(BaseRepository[Product]):
 
     async def is_referenced(self, product_id: uuid.UUID) -> bool:
         """
-        Return True if any other module references this product.
-
-        Products is the central item master every other module keys off
-        of rather than duplicating (see this module's docstring), so this
-        check grows as new modules link to Product by foreign key.
-        Currently checks: Suppliers (``supplier_product_links``). Future
-        modules (Inventory, Sales, Purchase) should extend this same
-        method rather than adding their own separate "can I delete this
-        product" check.
+        Return True if any other module references this product (Supplier links,
+        active Inquiries, Local Purchases, or Sale Orders).
         """
-        from sqlalchemy import exists, select
+        from sqlalchemy import exists, or_, select
 
+        from app.inquiries.models import InquiryItem
+        from app.purchases.local.models import LocalPurchase, LocalPurchaseItem
+        from app.sales.models import SaleOrder, SaleOrderItem
         from app.suppliers.models import SupplierProductLink
 
-        stmt = select(exists().where(SupplierProductLink.product_id == product_id))
+        stmt = select(
+            or_(
+                exists().where(SupplierProductLink.product_id == product_id),
+                exists().where(InquiryItem.product_id == product_id, InquiryItem.deleted_at.is_(None)),
+                exists().where(
+                    LocalPurchaseItem.product_id == product_id,
+                    LocalPurchase.id == LocalPurchaseItem.local_purchase_id,
+                    LocalPurchase.deleted_at.is_(None),
+                ),
+                exists().where(
+                    SaleOrderItem.product_id == product_id,
+                    SaleOrder.id == SaleOrderItem.sale_order_id,
+                    SaleOrder.deleted_at.is_(None),
+                ),
+            )
+        )
         result = await self.session.execute(stmt)
         return bool(result.scalar())

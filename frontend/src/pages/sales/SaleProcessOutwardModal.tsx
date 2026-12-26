@@ -80,9 +80,9 @@ export function SaleProcessOutwardModal({
       setOrder(o);
       setMovementDate(new Date().toISOString().slice(0, 10));
       setDispatchRemarks(`Outward dispatch for Sale Order ${o.order_no}`);
-      if (o.container_no) setContainerNo(o.container_no);
-      if (o.transporter_name) setTransporterName(o.transporter_name);
-      if (o.vehicle_no) setVehicleNo(o.vehicle_no);
+      setContainerNo(o.container_no || "");
+      setTransporterName(o.transporter_name || "");
+      setVehicleNo(o.vehicle_no || "");
       const rows: OutwardItemRow[] = (o.items || []).map((it) => ({
         product_id: it.product_id,
         product_name: it.product_name,

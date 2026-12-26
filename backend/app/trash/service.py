@@ -207,9 +207,29 @@ class TrashService:
             )
             if existing_primary_res.scalars().first() is not None:
                 row.is_primary = False
+        elif entity_type == "Product" and getattr(row, "product_code", None):
+            dup_prod_res = await self.db.execute(
+                select(model_cls.id).where(
+                    model_cls.product_code == row.product_code,
+                    model_cls.deleted_at.is_(None),
+                    model_cls.id != row.id,
+                )
+            )
+            if dup_prod_res.scalars().first() is not None:
+                from app.core.exceptions import ConflictException
+                raise ConflictException(
+                    f"Cannot restore Product '{row.product_code}' because an active product with the same code already exists."
+                )
 
         row.deleted_at = None
         await self.db.flush()
+        if entity_type == "Product":
+            try:
+                from app.planning.ws_manager import notify_source_record_changed, refresh_planning_cells_for_record
+                await refresh_planning_cells_for_record(self.db, "product", row.id)
+                await notify_source_record_changed("product", row.id)
+            except Exception:
+                pass
         try:
             from app.cache.dependency import get_cache_manager
             cache = get_cache_manager()
@@ -218,6 +238,8 @@ class TrashService:
                 await cache.delete_namespace("suppliers")
             elif entity_type == "Buyer":
                 await cache.delete_namespace("buyers")
+            elif entity_type == "Product":
+                await cache.delete_namespace("products")
         except Exception:
             pass
         return True

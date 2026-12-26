@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -204,9 +204,18 @@ async def import_products(
     service: ProductService = Depends(get_product_service),
     current_user: CurrentUser = Depends(require_permission("product.import")),
     audit_service: AuditService = Depends(get_audit_service),
+    db: AsyncSession = Depends(get_db_session),
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Import products from an uploaded CSV/XLSX file, validating every row."""
-    raw_bytes = await file.read()
+    from app.masters.import_export import MAX_IMPORT_BYTES
+
+    raw_bytes = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Import file exceeds maximum allowed size of {MAX_IMPORT_BYTES // (1024 * 1024)} MB.",
+        )
     summary = await service.import_file(file.filename or "import.csv", raw_bytes, update_existing=update_existing)
     await _record_action(
         audit_service=audit_service,
@@ -217,6 +226,15 @@ async def import_products(
         description=f"Imported products: {summary.created} created, {summary.updated} updated, {summary.failed} failed.",
         new_values=summary.as_dict(),
     )
+    if summary.created > 0 or summary.updated > 0:
+        await _publish_product_event(
+            db=db,
+            dispatcher=dispatcher,
+            event_type="product.updated",
+            product_id="bulk",
+            user_id=current_user.id,
+            changes={"created": summary.created, "updated": summary.updated},
+        )
     data = ImportSummaryRead(**summary.as_dict()).model_dump(mode="json")
     return build_success_response(data=data, request_id=request.state.request_id)
 
@@ -224,7 +242,7 @@ async def import_products(
 @router.post("/upload-image", summary="Upload product image to Supabase Storage")
 async def upload_product_image(
     file: UploadFile = File(...),
-    _current_user: CurrentUser = Depends(require_permission("product.create")),
+    _current_user: CurrentUser = Depends(require_any_permission("product.create", "product.update")),
 ) -> dict:
     """
     Upload a product image to Cloud Storage (bucket 'yinglima-product-images'),
@@ -367,7 +385,7 @@ async def bulk_activate_products(
 ) -> dict:
     """Set status of multiple products to active in high-speed batch."""
     products = await service.bulk_activate(payload.ids)
-    sync_tasks = []
+    inhyma_products = []
     for product in products:
         await _record_action(
             audit_service=audit_service,
@@ -386,13 +404,14 @@ async def bulk_activate_products(
             changes={"is_active": True},
         )
         if await is_inhyma_organization(db, product=product) or await was_product_synced_to_inhyma(db, product.id):
-            sync_tasks.append(
-                sync_product_to_inhyma(
-                    db, product, event_type="product.updated", actor_id=current_user.id, is_active=True
-                )
+            inhyma_products.append(product)
+    for product in inhyma_products:
+        try:
+            await sync_product_to_inhyma(
+                db, product, event_type="product.updated", actor_id=current_user.id, is_active=True
             )
-    if sync_tasks:
-        await asyncio.gather(*sync_tasks, return_exceptions=True)
+        except Exception as exc:
+            logger.warning("Inhyma sync failed during bulk activate for product %s: %s", product.id, exc)
     return build_success_response(
         data={"count": len(products), "ids": [str(p.id) for p in products]},
         request_id=request.state.request_id,
@@ -412,7 +431,7 @@ async def bulk_deactivate_products(
 ) -> dict:
     """Set status of multiple products to inactive in high-speed batch."""
     products = await service.bulk_deactivate(payload.ids)
-    sync_tasks = []
+    inhyma_products = []
     for product in products:
         await _record_action(
             audit_service=audit_service,
@@ -431,13 +450,14 @@ async def bulk_deactivate_products(
             changes={"is_active": False},
         )
         if await is_inhyma_organization(db, product=product) or await was_product_synced_to_inhyma(db, product.id):
-            sync_tasks.append(
-                sync_product_to_inhyma(
-                    db, product, event_type="product.updated", actor_id=current_user.id, is_active=False
-                )
+            inhyma_products.append(product)
+    for product in inhyma_products:
+        try:
+            await sync_product_to_inhyma(
+                db, product, event_type="product.updated", actor_id=current_user.id, is_active=False
             )
-    if sync_tasks:
-        await asyncio.gather(*sync_tasks, return_exceptions=True)
+        except Exception as exc:
+            logger.warning("Inhyma sync failed during bulk deactivate for product %s: %s", product.id, exc)
     return build_success_response(
         data={"count": len(products), "ids": [str(p.id) for p in products]},
         request_id=request.state.request_id,
@@ -529,15 +549,26 @@ async def delete_product(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),
 ) -> dict:
     """Soft-delete a product."""
+    prod_for_deact = None
+    should_sync_inhyma = False
     try:
         prod_for_deact = await service.get_by_id_or_raise(product_id)
-        if await is_inhyma_organization(db, product=prod_for_deact) or await was_product_synced_to_inhyma(db, product_id):
+        should_sync_inhyma = bool(
+            await is_inhyma_organization(db, product=prod_for_deact)
+            or await was_product_synced_to_inhyma(db, product_id)
+        )
+    except Exception:
+        prod_for_deact = None
+
+    await service.delete(product_id)
+
+    if prod_for_deact is not None and should_sync_inhyma:
+        try:
             await sync_product_to_inhyma(
                 db, prod_for_deact, event_type="product.deleted", actor_id=current_user.id, is_active=False
             )
-    except Exception:
-        pass
-    await service.delete(product_id)
+        except Exception as exc:
+            logger.warning("Inhyma sync failed after delete for product %s: %s", product_id, exc)
     await _record_action(
         audit_service=audit_service,
         request=request,

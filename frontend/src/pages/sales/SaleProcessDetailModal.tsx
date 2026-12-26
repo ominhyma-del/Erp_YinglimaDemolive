@@ -8,11 +8,21 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { apiGet, apiPatch, errorMessage } from "@/lib/api";
+import { Can } from "@/components/ui";
 import { DetailSkeleton, InlineTextSkeleton, TableSkeletonRows } from "@/components/Skeleton";
 import { Auth } from "@/lib/auth";
 import { useToast } from "@/lib/toast";
 import type { SaleOrder, SaleOrderStatus } from "@/types/saleProcess";
 import { getSaleOrderDetailCache, updateSaleOrderInCache } from "@/lib/saleProcessCache";
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 interface SaleProcessDetailModalProps {
   orderId: string;
@@ -145,7 +155,7 @@ export function SaleProcessDetailModal({
       bg = "#fef3c7";
       color = "#b45309";
       border = "#fde68a";
-    } else if (s === "sales_confirmed") {
+    } else if (s === "confirmed" || s === "sales_confirmed") {
       bg = "#e0f2fe";
       color = "#0369a1";
       border = "#bae6fd";
@@ -260,35 +270,42 @@ export function SaleProcessDetailModal({
       ? (isCostingMode
           ? docData.items
               .map(
-                (it: any) => `
+                (it: any) => {
+                  const rmbVat = Number(it.unit_price_rmb_with_vat || 0);
+                  const vatDiv = 1 + (Number(it.vat_rate || 0) / 100);
+                  const rmbEx = it.unit_price_rmb_ex_vat != null ? Number(it.unit_price_rmb_ex_vat) : (vatDiv > 0 ? rmbVat / vatDiv : rmbVat);
+                  const inclProfit = it.including_profit_rmb != null ? Number(it.including_profit_rmb) : (rmbEx * (1 + (costingParams.profit_percent || 3) / 100));
+                  const freightUnit = Number(it.freight_unit_usd ?? it.freight_per_unit_usd ?? 0);
+                  return `
             <tr>
-              <td style="text-align:center; padding: 4px 2px;">${it.sr_no}</td>
-              <td style="padding: 4px 6px; font-weight:600;">${it.description}</td>
-              <td style="text-align:center; padding: 4px 3px;">${it.hs_code || "—"}</td>
-              <td style="text-align:center; padding: 4px 2px;">${it.uom}</td>
+              <td style="text-align:center; padding: 4px 2px;">${escapeHtml(it.sr_no)}</td>
+              <td style="padding: 4px 6px; font-weight:600;">${escapeHtml(it.description)}</td>
+              <td style="text-align:center; padding: 4px 3px;">${escapeHtml(it.hs_code || "—")}</td>
+              <td style="text-align:center; padding: 4px 2px;">${escapeHtml(it.uom)}</td>
               <td style="text-align:right; padding: 4px 3px; font-weight:700;">${Number(it.quantity).toLocaleString()}</td>
               <td style="text-align:right; padding: 4px 3px;">$${Number(it.unit_price_usd).toFixed(2)}</td>
               <td style="text-align:right; padding: 4px 3px; font-weight:700; color:#1e3a8a;">$${Number(it.total_amount_usd).toFixed(2)}</td>
-              <td style="text-align:right; padding: 4px 3px;">¥${Number(it.unit_price_rmb_with_vat || it.unit_price_rmb || 0).toFixed(2)}</td>
-              <td style="text-align:right; padding: 4px 3px;">¥${Number(it.unit_price_rmb_ex_vat || (Number(it.unit_price_rmb_with_vat || it.unit_price_rmb || 0) / 1.13)).toFixed(2)}</td>
-              <td style="text-align:right; padding: 4px 3px;">¥${Number(it.including_profit_rmb || (Number(it.unit_price_rmb_ex_vat || 0) * (1 + (costingParams.profit_percent || 3) / 100))).toFixed(2)}</td>
+              <td style="text-align:right; padding: 4px 3px;">¥${rmbVat.toFixed(2)}</td>
+              <td style="text-align:right; padding: 4px 3px;">¥${rmbEx.toFixed(2)}</td>
+              <td style="text-align:right; padding: 4px 3px;">¥${inclProfit.toFixed(2)}</td>
               <td style="text-align:right; padding: 4px 3px;">$${Number(it.fob_price_usd || 0).toFixed(3)}</td>
-              <td style="text-align:right; padding: 4px 3px;">$${Number(it.freight_per_unit_usd || 0).toFixed(3)}</td>
+              <td style="text-align:right; padding: 4px 3px;">$${freightUnit.toFixed(3)}</td>
               <td style="text-align:right; padding: 4px 3px; font-weight:700;">$${Number(it.cfr_price_usd || it.unit_price_usd || 0).toFixed(2)}</td>
-              <td style="text-align:center; padding: 4px 3px; font-size:8px;">${it.supplier_name || "—"}</td>
+              <td style="text-align:center; padding: 4px 3px; font-size:8px;">${escapeHtml(it.supplier_name || "—")}</td>
               <td style="text-align:right; padding: 4px 3px;">${Number(it.total_cbm || 0).toFixed(3)}</td>
-              <td style="text-align:right; padding: 4px 3px; font-weight:700;">¥${Number(it.total_supplier_amount_rmb || (Number(it.unit_price_rmb_with_vat || 0) * Number(it.quantity || 0))).toFixed(2)}</td>
-            </tr>`
+              <td style="text-align:right; padding: 4px 3px; font-weight:700;">¥${Number(it.total_supplier_amount_rmb || (rmbVat * Number(it.quantity || 0))).toFixed(2)}</td>
+            </tr>`;
+                }
               )
               .join("")
           : docData.items
               .map(
                 (it: any) => `
             <tr>
-              <td style="text-align:center; padding: 5px 4px;">${it.sr_no}</td>
-              <td style="padding: 5px 8px;">${it.description}</td>
-              <td style="text-align:center; padding: 5px 6px;">${it.hs_code || "—"}</td>
-              <td style="text-align:center; padding: 5px 6px;">${it.uom}</td>
+              <td style="text-align:center; padding: 5px 4px;">${escapeHtml(it.sr_no)}</td>
+              <td style="padding: 5px 8px;">${escapeHtml(it.description)}</td>
+              <td style="text-align:center; padding: 5px 6px;">${escapeHtml(it.hs_code || "—")}</td>
+              <td style="text-align:center; padding: 5px 6px;">${escapeHtml(it.uom)}</td>
               <td style="text-align:right; padding: 5px 6px;">${Number(it.quantity).toLocaleString()}</td>
               <td style="text-align:right; padding: 5px 6px;">$${Number(it.unit_price_usd).toFixed(2)}</td>
               <td style="text-align:right; padding: 5px 6px; font-weight:700;">$${Number(it.total_amount_usd).toFixed(2)}</td>
@@ -300,11 +317,11 @@ export function SaleProcessDetailModal({
           .map(
             (it: any) => `
         <tr>
-          <td style="text-align:center; padding: 5px 4px;">${it.sr_no}</td>
-          <td style="padding: 5px 8px;">${it.description}</td>
+          <td style="text-align:center; padding: 5px 4px;">${escapeHtml(it.sr_no)}</td>
+          <td style="padding: 5px 8px;">${escapeHtml(it.description)}</td>
           <td style="text-align:right; padding: 5px 6px;">${Number(it.quantity).toLocaleString()}</td>
-          <td style="text-align:right; padding: 5px 6px;">${it.packages}</td>
-          <td style="text-align:center; padding: 5px 6px;">${it.uom}</td>
+          <td style="text-align:right; padding: 5px 6px;">${escapeHtml(it.packages)}</td>
+          <td style="text-align:center; padding: 5px 6px;">${escapeHtml(it.uom)}</td>
           <td style="text-align:right; padding: 5px 6px;">${Number(it.net_weight).toFixed(2)}</td>
           <td style="text-align:right; padding: 5px 6px;">${Number(it.gross_weight).toFixed(2)}</td>
         </tr>`
@@ -524,23 +541,23 @@ export function SaleProcessDetailModal({
         <body>
           <div class="non-breaking">
             <div class="header">
-              <div class="company-name">${docData.shipper.company_name}</div>
+              <div class="company-name">${escapeHtml(docData.shipper.company_name)}</div>
               <div class="company-contact">
-                Email: ${docData.shipper.email} | Mobile: ${docData.shipper.phone} | WeChat: ${docData.shipper.wechat}
+                Email: ${escapeHtml(docData.shipper.email)} | Mobile: ${escapeHtml(docData.shipper.phone)} | WeChat: ${escapeHtml(docData.shipper.wechat)}
               </div>
               <div class="company-contact">
-                Address: ${docData.shipper.address}
+                Address: ${escapeHtml(docData.shipper.address)}
               </div>
             </div>
 
-            <div class="doc-title">${title}</div>
+            <div class="doc-title">${escapeHtml(title)}</div>
 
             <table>
               <tr>
-                <td style="width: 25%; font-weight: 700; background: #f8fafc;">${docNoLabel}</td>
-                <td style="width: 40%; font-weight: 700;">${docData.consignment_code}</td>
+                <td style="width: 25%; font-weight: 700; background: #f8fafc;">${escapeHtml(docNoLabel)}</td>
+                <td style="width: 40%; font-weight: 700;">${escapeHtml(docData.consignment_code)}</td>
                 <td style="width: 15%; font-weight: 700; background: #f8fafc; text-align: center;">Date</td>
-                <td style="width: 20%; font-weight: 700; text-align: right;">${docData.order_date}</td>
+                <td style="width: 20%; font-weight: 700; text-align: right;">${escapeHtml(docData.order_date)}</td>
               </tr>
             </table>
 
@@ -551,18 +568,18 @@ export function SaleProcessDetailModal({
               </tr>
               <tr>
                 <td style="vertical-align: top; width: 50%;">
-                  <strong>${docData.shipper.company_name}</strong><br />
-                  ${docData.shipper.address}<br />
-                  <strong>Contact:</strong> ${docData.shipper.contact_person}<br />
-                  <strong>Phone:</strong> ${docData.shipper.phone}<br />
-                  <strong>Email:</strong> ${docData.shipper.email}
+                  <strong>${escapeHtml(docData.shipper.company_name)}</strong><br />
+                  ${escapeHtml(docData.shipper.address)}<br />
+                  <strong>Contact:</strong> ${escapeHtml(docData.shipper.contact_person)}<br />
+                  <strong>Phone:</strong> ${escapeHtml(docData.shipper.phone)}<br />
+                  <strong>Email:</strong> ${escapeHtml(docData.shipper.email)}
                 </td>
                 <td style="vertical-align: top; width: 50%;">
-                  <strong>${docData.recipient.company_name || "—"}</strong><br />
-                  <span style="white-space: pre-line;">${docData.recipient.address || "—"}</span><br />
-                  <strong>Contact:</strong> ${docData.recipient.contact_person || "—"}<br />
-                  <strong>Phone:</strong> ${docData.recipient.phone || "—"}<br />
-                  <strong>Email:</strong> ${docData.recipient.email || "—"}
+                  <strong>${escapeHtml(docData.recipient.company_name || "—")}</strong><br />
+                  <span style="white-space: pre-line;">${escapeHtml(docData.recipient.address || "—")}</span><br />
+                  <strong>Contact:</strong> ${escapeHtml(docData.recipient.contact_person || "—")}<br />
+                  <strong>Phone:</strong> ${escapeHtml(docData.recipient.phone || "—")}<br />
+                  <strong>Email:</strong> ${escapeHtml(docData.recipient.email || "—")}
                 </td>
               </tr>
             </table>
@@ -1547,32 +1564,13 @@ export function SaleProcessDetailModal({
                   </div>
                 </div>
 
+                <Can permission="sale_process.approve">
                 <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                   {order.status === "pending" && (
                     <button
                       type="button"
                       disabled={updatingStatus}
-                      onClick={() => setShowStatusModal("sales_confirmed")}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: "6px",
-                        background: "#0284c7",
-                        color: "#ffffff",
-                        border: "none",
-                        fontWeight: 600,
-                        fontSize: "12px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      ✓ Confirm Sales
-                    </button>
-                  )}
-
-                  {(order.status === "pending" || order.status === "sales_confirmed") && (
-                    <button
-                      type="button"
-                      disabled={updatingStatus}
-                      onClick={() => setShowStatusModal("admin_approved")}
+                      onClick={() => setShowStatusModal("confirmed")}
                       style={{
                         padding: "6px 12px",
                         borderRadius: "6px",
@@ -1584,11 +1582,31 @@ export function SaleProcessDetailModal({
                         cursor: "pointer",
                       }}
                     >
-                      ★ Admin Approve
+                      ✅ Confirm Order
                     </button>
                   )}
 
-                  {order.status === "admin_approved" && (
+                  {(order.status === "confirmed" || order.status === "sales_confirmed") && (
+                    <button
+                      type="button"
+                      disabled={updatingStatus}
+                      onClick={() => setShowStatusModal("pending")}
+                      style={{
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        background: "#f59e0b",
+                        color: "#ffffff",
+                        border: "none",
+                        fontWeight: 600,
+                        fontSize: "12px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      ↩️ Revert to Pending
+                    </button>
+                  )}
+
+                  {(order.status === "confirmed" || order.status === "sales_confirmed" || order.status === "admin_approved") && (
                     <button
                       type="button"
                       disabled={updatingStatus}
@@ -1632,7 +1650,7 @@ export function SaleProcessDetailModal({
                     </button>
                   )}
 
-                  {order.status !== "cancelled" && (
+                  {(order.status === "pending" || order.status === "confirmed" || order.status === "sales_confirmed") && (
                     <button
                       type="button"
                       disabled={updatingStatus}
@@ -1652,6 +1670,7 @@ export function SaleProcessDetailModal({
                     </button>
                   )}
                 </div>
+                </Can>
               </div>
             </div>
             )}
@@ -2112,59 +2131,87 @@ export function SaleProcessDetailModal({
 
                 <div style={{ overflowX: "auto" }}>
                   <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "11.5px" }}>
-                    <thead>
-                      <tr style={{ background: "#fef08a", color: "#78350f" }}>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "center" }}>#</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "left" }}>Supplier</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "left" }}>Description</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Qty</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Unit Price (RMB with VAT)</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Total RMB (with VAT)</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Ex-VAT (RMB)</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Incl. Profit 3%</th>
-                        <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>FOB Price (USD)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tradeDetails.spare_items.map((sp: any, idx: number) => {
-                        const totalRmbVat = Number(sp.total_supplier_amount_rmb || (sp.unit_price_rmb_with_vat * sp.quantity) || 0);
-                        const exVat = totalRmbVat / 1.13;
-                        const profitRmb = exVat * 1.03;
-                        const usdRate = Number(tradeDetails.totals?.costing?.usd_exchange_rate || 6.70);
-                        const fobUsd = profitRmb / usdRate;
+                    {(() => {
+                      const spProfitPct = Number(tradeDetails.totals?.costing?.profit_percent ?? 3);
+                      const spProfitMult = 1 + spProfitPct / 100;
+                      const spUsdRate = Number(tradeDetails.totals?.costing?.usd_exchange_rate || 6.70);
+                      const sumRmbVat = tradeDetails.spare_items.reduce(
+                        (acc: number, s: any) => acc + Number(s.total_supplier_amount_rmb || (Number(s.unit_price_rmb_with_vat || 0) * Number(s.quantity || 0)) || 0),
+                        0
+                      );
+                      const sumExVat = tradeDetails.spare_items.reduce((acc: number, s: any) => {
+                        const qty = Number(s.quantity || 0);
+                        const rowVat = Number(s.total_supplier_amount_rmb || (Number(s.unit_price_rmb_with_vat || 0) * qty) || 0);
+                        const vatDiv = 1 + (Number(s.vat_rate || 0) / 100);
+                        const rowEx = s.unit_price_rmb_ex_vat != null
+                          ? Number(s.unit_price_rmb_ex_vat) * qty
+                          : (vatDiv > 0 ? rowVat / vatDiv : rowVat);
+                        return acc + rowEx;
+                      }, 0);
+                      const sumProfit = sumExVat * spProfitMult;
+                      const sumFobUsd = spUsdRate > 0 ? sumProfit / spUsdRate : 0;
 
-                        return (
-                          <tr key={idx} style={{ background: idx % 2 === 0 ? "#ffffff" : "#f8fafc" }}>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "center" }}>{idx + 1}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", fontWeight: 600 }}>{sp.supplier_name || "—"}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px" }}>{sp.description}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 600 }}>{sp.quantity}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{Number(sp.unit_price_rmb_with_vat || 0).toFixed(2)}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 700, color: "#1e3a8a" }}>¥{totalRmbVat.toFixed(2)}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{exVat.toFixed(2)}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{profitRmb.toFixed(2)}</td>
-                            <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 700, color: "#15803d" }}>${fobUsd.toFixed(2)}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                    <tfoot>
-                      <tr style={{ background: "#fef9c3", fontWeight: 800 }}>
-                        <td colSpan={5} style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "center" }}>TOTAL SPARES SUMMARY</td>
-                        <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right", color: "#1e3a8a" }}>
-                          ¥{tradeDetails.spare_items.reduce((acc: number, s: any) => acc + Number(s.total_supplier_amount_rmb || (s.unit_price_rmb_with_vat * s.quantity) || 0), 0).toFixed(2)}
-                        </td>
-                        <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>
-                          ¥{(tradeDetails.spare_items.reduce((acc: number, s: any) => acc + Number(s.total_supplier_amount_rmb || (s.unit_price_rmb_with_vat * s.quantity) || 0), 0) / 1.13).toFixed(2)}
-                        </td>
-                        <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>
-                          ¥{((tradeDetails.spare_items.reduce((acc: number, s: any) => acc + Number(s.total_supplier_amount_rmb || (s.unit_price_rmb_with_vat * s.quantity) || 0), 0) / 1.13) * 1.03).toFixed(2)}
-                        </td>
-                        <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right", color: "#15803d" }}>
-                          ${(((tradeDetails.spare_items.reduce((acc: number, s: any) => acc + Number(s.total_supplier_amount_rmb || (s.unit_price_rmb_with_vat * s.quantity) || 0), 0) / 1.13) * 1.03) / Number(tradeDetails.totals?.costing?.usd_exchange_rate || 6.70)).toFixed(2)}
-                        </td>
-                      </tr>
-                    </tfoot>
+                      return (
+                        <>
+                          <thead>
+                            <tr style={{ background: "#fef08a", color: "#78350f" }}>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "center" }}>#</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "left" }}>Supplier</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "left" }}>Description</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Qty</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Unit Price (RMB with VAT)</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Total RMB (with VAT)</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Ex-VAT (RMB)</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>Incl. Profit {spProfitPct}%</th>
+                              <th style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>FOB Price (USD)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tradeDetails.spare_items.map((sp: any, idx: number) => {
+                              const qty = Number(sp.quantity || 0);
+                              const totalRmbVat = Number(sp.total_supplier_amount_rmb || (Number(sp.unit_price_rmb_with_vat || 0) * qty) || 0);
+                              const vatDiv = 1 + (Number(sp.vat_rate || 0) / 100);
+                              const exVat = sp.unit_price_rmb_ex_vat != null
+                                ? Number(sp.unit_price_rmb_ex_vat) * qty
+                                : (vatDiv > 0 ? totalRmbVat / vatDiv : totalRmbVat);
+                              const profitRmb = exVat * spProfitMult;
+                              const fobUsd = spUsdRate > 0 ? profitRmb / spUsdRate : 0;
+
+                              return (
+                                <tr key={idx} style={{ background: idx % 2 === 0 ? "#ffffff" : "#f8fafc" }}>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "center" }}>{idx + 1}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", fontWeight: 600 }}>{sp.supplier_name || "—"}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px" }}>{sp.description}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 600 }}>{sp.quantity}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{Number(sp.unit_price_rmb_with_vat || 0).toFixed(2)}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 700, color: "#1e3a8a" }}>¥{totalRmbVat.toFixed(2)}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{exVat.toFixed(2)}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right" }}>¥{profitRmb.toFixed(2)}</td>
+                                  <td style={{ border: "1px solid #e2e8f0", padding: "6px", textAlign: "right", fontWeight: 700, color: "#15803d" }}>${fobUsd.toFixed(2)}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                          <tfoot>
+                            <tr style={{ background: "#fef9c3", fontWeight: 800 }}>
+                              <td colSpan={5} style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "center" }}>TOTAL SPARES SUMMARY</td>
+                              <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right", color: "#1e3a8a" }}>
+                                ¥{sumRmbVat.toFixed(2)}
+                              </td>
+                              <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>
+                                ¥{sumExVat.toFixed(2)}
+                              </td>
+                              <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right" }}>
+                                ¥{sumProfit.toFixed(2)}
+                              </td>
+                              <td style={{ border: "1px solid #cbd5e1", padding: "8px", textAlign: "right", color: "#15803d" }}>
+                                ${sumFobUsd.toFixed(2)}
+                              </td>
+                            </tr>
+                          </tfoot>
+                        </>
+                      );
+                    })()}
                   </table>
                 </div>
               </div>

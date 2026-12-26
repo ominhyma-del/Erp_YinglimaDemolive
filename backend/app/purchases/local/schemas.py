@@ -107,16 +107,16 @@ class LocalPurchaseUpdate(BaseModel):
 
     supplier_id: uuid.UUID | None = None
     supplier_name: str | None = None
-    invoice_no: str | None = None
+    invoice_no: str | None = Field(default=None, min_length=1, max_length=100)
     invoice_date: date | None = None
     currency: str | None = None
-    invoice_total_value: float | None = None
+    invoice_total_value: float | None = Field(default=None, ge=0)
     bill_file_url: str | None = None
 
-    packing_forwarding: float | None = None
-    transport_expense: float | None = None
-    offloading_expense: float | None = None
-    other_expense: float | None = None
+    packing_forwarding: float | None = Field(default=None, ge=0)
+    transport_expense: float | None = Field(default=None, ge=0)
+    offloading_expense: float | None = Field(default=None, ge=0)
+    other_expense: float | None = Field(default=None, ge=0)
     remarks: str | None = None
     status: str | None = None
     items: list[LocalPurchaseItemUpdate] | None = None
@@ -181,10 +181,10 @@ class LocalPurchaseInwardItem(BaseModel):
     product_id: uuid.UUID | None = None
     product_name: str
     product_code: str | None = None
-    expected_quantity: float
-    quantity: float
-    damaged_quantity: float = 0.0
-    unit_rate: float = 0.0
+    expected_quantity: float = Field(ge=0)
+    quantity: float = Field(ge=0)
+    damaged_quantity: float = Field(default=0.0, ge=0)
+    unit_rate: float = Field(default=0.0, ge=0)
     remarks: str | None = None
 
 

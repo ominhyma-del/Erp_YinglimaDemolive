@@ -11,11 +11,13 @@
 
 import { useEffect, useState } from "react";
 import { apiGet, errorMessage } from "@/lib/api";
+import { useAuth } from "@/lib/hooks";
 import { DetailSkeleton, TableSkeletonRows } from "@/components/Skeleton";
 import type { LocalPurchaseDetail, LocalPurchaseSummary } from "@/types/localPurchase";
 import {
   getLocalPurchaseDetailCache,
   updateLocalPurchaseInCache,
+  openFreshLocalPurchaseBill,
 } from "@/lib/localPurchaseCache";
 
 interface LocalPurchaseDetailModalProps {
@@ -33,6 +35,7 @@ export function LocalPurchaseDetailModal({
   onClose,
   onEdit,
 }: LocalPurchaseDetailModalProps) {
+  const { hasPermission } = useAuth();
   const [detail, setDetail] = useState<LocalPurchaseDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -218,11 +221,9 @@ export function LocalPurchaseDetailModal({
 
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             {detail?.bill_file_url && (
-              <a
-                href={detail.bill_file_url}
-                target="_blank"
-                rel="noreferrer"
-                download
+              <button
+                type="button"
+                onClick={() => void openFreshLocalPurchaseBill(detail.id, detail.bill_file_url)}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -234,12 +235,12 @@ export function LocalPurchaseDetailModal({
                   border: "1px solid #a7f3d0",
                   borderRadius: "6px",
                   padding: "5px 12px",
-                  textDecoration: "none",
+                  cursor: "pointer",
                 }}
                 title="Download original invoice bill from Supabase"
               >
                 📥 Download Bill
-              </a>
+              </button>
             )}
             <button
               type="button"
@@ -444,21 +445,24 @@ export function LocalPurchaseDetailModal({
                   </div>
                   <div style={{ fontSize: "12px", marginTop: "1px" }}>
                     {detail.bill_file_url ? (
-                      <a
-                        href={detail.bill_file_url}
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
+                        onClick={() => void openFreshLocalPurchaseBill(detail.id, detail.bill_file_url)}
                         style={{
                           color: "#16a34a",
-                          textDecoration: "none",
+                          background: "none",
+                          border: "none",
+                          padding: 0,
+                          cursor: "pointer",
                           fontWeight: 700,
+                          fontSize: "12px",
                           display: "inline-flex",
                           alignItems: "center",
                           gap: "3px",
                         }}
                       >
                         <span>📥</span> Download File
-                      </a>
+                      </button>
                     ) : (
                       <span style={{ color: "#94a3b8" }}>— None</span>
                     )}
@@ -817,7 +821,10 @@ export function LocalPurchaseDetailModal({
           }}
         >
           <div>
-            {detail && (
+            {detail &&
+              hasPermission("local_purchase.update") &&
+              detail.status !== "Inwarded" &&
+              !detail.stock_movement_id && (
               <button
                 type="button"
                 onClick={() => {

@@ -513,11 +513,12 @@ class SaleService:
         self,
         product_id: uuid.UUID,
         quantity: float = 1.0,
+        usd_rate: float = 6.70,
+        profit_percent: float = 3.0,
     ) -> dict[str, Any]:
         """
         Fetch supplier, factory purchase price (with VAT in RMB), CBM, and HSN refund VAT.
-        Primary source of truth is the latest confirmed Local Purchase invoice!
-        Fallback is Product Prices preferred quotation.
+        Primary source of truth is the latest confirmed/inwarded Local Purchase invoice (Strict Zero-Fallback).
         """
         prod = await self.session.get(Product, product_id)
         if not prod:
@@ -608,10 +609,11 @@ class SaleService:
         boxes = math.ceil(quantity / pack_qty) if pack_qty > 0 else quantity
         total_cbm = round(cbm_unit * boxes, 4)
 
-        # 5. Default profit % and price with profit
-        profit_percent = 3.0
-        price_with_profit_rmb = round(unit_price_rmb_ex_vat * (1.0 + (profit_percent / 100.0)), 2)
-        fob_price_usd = round(price_with_profit_rmb / 6.70, 4) if price_with_profit_rmb > 0 else 0.0
+        # 5. Profit % and price with profit (respects caller's exchange rate & margin)
+        eff_profit_pct = float(profit_percent if profit_percent is not None and profit_percent >= 0 else 3.0)
+        eff_usd_rate = float(usd_rate if usd_rate and usd_rate > 0 else 6.70)
+        price_with_profit_rmb = round(unit_price_rmb_ex_vat * (1.0 + (eff_profit_pct / 100.0)), 2)
+        fob_price_usd = round(price_with_profit_rmb / eff_usd_rate, 4) if price_with_profit_rmb > 0 else 0.0
         total_supplier_amount_rmb = round(unit_price_rmb_with_vat * quantity, 2)
 
         # 6. Determine if item belongs to Spare Parts category
@@ -632,7 +634,7 @@ class SaleService:
             "unit_price_rmb_with_vat": unit_price_rmb_with_vat,
             "unit_price_rmb_ex_vat": unit_price_rmb_ex_vat,
             "refund_vat_percent": refund_vat_percent,
-            "profit_percent": profit_percent,
+            "profit_percent": eff_profit_pct,
             "price_with_profit_rmb": price_with_profit_rmb,
             "fob_price_usd": fob_price_usd,
             "freight_unit_usd": 0.0,
@@ -730,12 +732,9 @@ class SaleService:
             order_date=payload.order_date,
             delivery_date=payload.delivery_date,
             currency=payload.currency or "RMB",
-            # Allow only pre-dispatch workflow states on create; never allow spoofing 'dispatched'/'lr' (AUD-045)
-            status=(
-                (payload.status or "pending").strip().lower()
-                if (payload.status or "pending").strip().lower() in ("pending", "confirmed", "sales_confirmed", "admin_approved")
-                else "pending"
-            ),
+            # Per MODULE_SALE_PROCESS.md §13.1, newly created orders always begin in 'pending'
+            # so confirmation requires explicit approval (sale_process.approve) and triggers Inhyma sync.
+            status="pending",
             total_basic=round(total_basic, 2),
             total_tax=round(total_tax, 2),
             total_amount=round(total_amount, 2),
@@ -1124,7 +1123,22 @@ class SaleService:
 
         items_to_dispatch: list[StockMovementItemCreate] = []
         if dispatch_data and dispatch_data.items:
+            order_rate_by_pid = {
+                s_item.product_id: float(s_item.unit_rate or 0.0)
+                for s_item in order.items
+                if s_item.product_id
+            }
+            order_rate_by_name = {
+                (s_item.product_name or "").strip().lower(): float(s_item.unit_rate or 0.0)
+                for s_item in order.items
+            }
             for itm in dispatch_data.items:
+                resolved_rate = float(getattr(itm, "unit_rate", 0.0) or 0.0)
+                if resolved_rate <= 0:
+                    if itm.product_id and itm.product_id in order_rate_by_pid:
+                        resolved_rate = order_rate_by_pid[itm.product_id]
+                    else:
+                        resolved_rate = order_rate_by_name.get((itm.product_name or "").strip().lower(), 0.0)
                 items_to_dispatch.append(
                     StockMovementItemCreate(
                         product_id=itm.product_id,
@@ -1134,6 +1148,7 @@ class SaleService:
                         quantity=itm.quantity,
                         damaged_quantity=0.0,
                         accepted_quantity=itm.quantity,
+                        unit_rate=resolved_rate,
                         remarks=itm.remarks,
                     )
                 )
@@ -1174,6 +1189,7 @@ class SaleService:
             data=movement_payload,
             created_by_id=created_by_id,
             created_by_name=created_by_name,
+            auto_commit=False,
         )
 
         order.status = "dispatched"
@@ -1390,10 +1406,11 @@ class SaleService:
         tot_gr_wt = 0.0
         tot_cbm = 0.0
 
-        # Batch pre-fetch all products, UOMs, and Categories in single queries
+        # Batch pre-fetch all products, UOMs, HSN codes, and Categories in single queries
         product_ids = {it.product_id for it in order.items if it.product_id}
         products_by_id: dict[uuid.UUID, Product] = {}
         uoms_by_id: dict[uuid.UUID, UnitOfMeasurement] = {}
+        hsns_by_id: dict[uuid.UUID, HsnCode] = {}
         categories_by_id: dict[uuid.UUID, ProductCategory] = {}
 
         if product_ids:
@@ -1408,6 +1425,13 @@ class SaleService:
                 uom_res = await self.session.execute(uom_stmt)
                 for u in uom_res.scalars().all():
                     uoms_by_id[u.id] = u
+
+            hsn_ids = {p.hsn_id for p in products_by_id.values() if p.hsn_id}
+            if hsn_ids:
+                hsn_stmt = select(HsnCode).where(HsnCode.id.in_(hsn_ids))
+                hsn_res = await self.session.execute(hsn_stmt)
+                for h in hsn_res.scalars().all():
+                    hsns_by_id[h.id] = h
 
             cat_ids = {p.category_id for p in products_by_id.values() if p.category_id}
             if cat_ids:
@@ -1430,39 +1454,65 @@ class SaleService:
 
             qty = float(item.quantity)
 
-            # Currency calculation
+            # Currency calculation (use order's costing exchange rate / CFR USD consistently)
+            eff_fx_rate = float(order.usd_exchange_rate or 0.0) or cny_rate
             if order.currency.upper() in ("RMB", "CNY"):
                 unit_rmb = float(item.unit_rate)
-                unit_usd = round(unit_rmb / cny_rate, 2)
+                if item.cfr_price_usd and float(item.cfr_price_usd) > 0:
+                    unit_usd = round(float(item.cfr_price_usd), 2)
+                else:
+                    unit_usd = round(unit_rmb / eff_fx_rate, 2) if eff_fx_rate > 0 else 0.0
             else:
                 unit_usd = float(item.unit_rate)
-                unit_rmb = round(unit_usd * cny_rate, 2)
+                unit_rmb = round(unit_usd * eff_fx_rate, 2)
 
             amt_usd = round(unit_usd * qty, 2)
             amt_rmb = round(unit_rmb * qty, 2)
 
-            # Packing & Weight calculation
+            # Packing & Weight calculation (per MODULE_SALE_PROCESS.md §5:
+            # packaging_net_weight / packaging_gross_weight are PER CARTON -> multiply by packages;
+            # only product.weight fallback is PER UNIT -> multiply by qty.
+            # Never mix carton-basis Gross with piece-basis Net, and ensure Gross >= Net.)
             pack_qty = float(product.packaging_quantity or 1.0) if product and product.packaging_quantity else 1.0
             packages = max(1, math.ceil(qty / pack_qty)) if pack_qty > 0 else int(qty)
 
-            unit_net = float(product.packaging_net_weight or product.weight or 0.0) if product else 0.0
-            unit_gr = float(product.packaging_gross_weight or product.weight or 0.0) if product else 0.0
+            pkg_net = float(product.packaging_net_weight or 0.0) if product else 0.0
+            pkg_gr = float(product.packaging_gross_weight or 0.0) if product else 0.0
+            unit_wt = float(product.weight or 0.0) if product else 0.0
 
-            line_net_wt = round(qty * unit_net, 2) if unit_net > 0 else 0.0
-            line_gr_wt = round(qty * unit_gr, 2) if unit_gr > 0 else 0.0
+            if pkg_net > 0 or pkg_gr > 0:
+                eff_pkg_net = pkg_net if pkg_net > 0 else pkg_gr
+                eff_pkg_gr = pkg_gr if pkg_gr > 0 else pkg_net
+                line_net_wt = round(packages * eff_pkg_net, 2)
+                line_gr_wt = round(packages * max(eff_pkg_gr, eff_pkg_net), 2)
+            elif unit_wt > 0:
+                line_net_wt = round(qty * unit_wt, 2)
+                line_gr_wt = round(qty * unit_wt, 2)
+            else:
+                line_net_wt = 0.0
+                line_gr_wt = 0.0
 
             line_cbm = round(float(product.packaging_unit_cbm or 0.0) * packages, 4) if product and product.packaging_unit_cbm else 0.0
 
-            hs_code = item.hsn_code or (product.barcode if product else None) or ""
+            # Resolve HSN code from item or Product's linked HsnCode (never product.barcode)
+            prod_hsn_obj = hsns_by_id.get(product.hsn_id) if (product and product.hsn_id) else None
+            hs_code = item.hsn_code or (prod_hsn_obj.code if prod_hsn_obj else None) or ""
 
             # Check if this item is a spare part
             is_spare_item = bool(getattr(item, "is_spare", False))
             # Per-order item.is_spare is authoritative; categories_by_id kept for reference
             _ = categories_by_id
 
-
-
-
+            # Strict Zero-Fallback Rule (MODULE_SALE_PROCESS.md §5 / §6.1 / §11.3):
+            # Never substitute product.supplier_name or unit_rmb/1.13 for unpurchased items.
+            item_rmb_with_vat = float(item.unit_price_rmb_with_vat or 0.0)
+            item_rmb_ex_vat = float(item.unit_price_rmb_ex_vat or 0.0)
+            item_vat_rate = float(item.tax_percent or 0.0)
+            item_tot_sup_rmb = (
+                float(item.total_supplier_amount_rmb)
+                if item.total_supplier_amount_rmb is not None and float(item.total_supplier_amount_rmb) > 0
+                else round(item_rmb_with_vat * qty, 2)
+            )
 
             item_dict = {
                 "product_id": str(item.product_id) if item.product_id else None,
@@ -1479,18 +1529,19 @@ class SaleService:
                 "net_weight": line_net_wt,
                 "gross_weight": line_gr_wt,
                 "cbm": line_cbm,
-                # CI Costing Engine details
+                # CI Costing Engine details (Strict Zero-Fallback preserved)
                 "supplier_id": str(item.supplier_id) if item.supplier_id else None,
-                "supplier_name": item.supplier_name or (product.supplier_name if product else None) or "—",
-                "unit_price_rmb_with_vat": float(item.unit_price_rmb_with_vat or unit_rmb),
-                "unit_price_rmb_ex_vat": float(item.unit_price_rmb_ex_vat or round(unit_rmb / 1.13, 2)),
+                "supplier_name": item.supplier_name or "—",
+                "unit_price_rmb_with_vat": item_rmb_with_vat,
+                "unit_price_rmb_ex_vat": item_rmb_ex_vat,
+                "vat_rate": item_vat_rate,
                 "profit_percent": float(item.profit_percent if item.profit_percent is not None else 3.0),
                 "fob_price_usd": float(item.fob_price_usd or 0.0),
                 "freight_unit_usd": float(item.freight_unit_usd or 0.0),
                 "cfr_price_usd": float(item.cfr_price_usd or unit_usd),
                 "cbm_per_unit": float(item.cbm_per_unit or 0.0),
                 "total_cbm": float(item.total_cbm or line_cbm),
-                "total_supplier_amount_rmb": float(item.total_supplier_amount_rmb or (float(item.unit_price_rmb_with_vat or unit_rmb) * qty)),
+                "total_supplier_amount_rmb": item_tot_sup_rmb,
                 "is_spare": is_spare_item,
             }
 
@@ -1506,12 +1557,16 @@ class SaleService:
             costing_profit_pct = float(order.profit_percent if order.profit_percent is not None else 3.0)
             costing_usd_rate = float(order.usd_exchange_rate or 6.70)
             spares_total_rmb_with_vat = round(sum(s["total_supplier_amount_rmb"] for s in spares_data), 2)
-            spares_total_rmb_ex_vat = round(spares_total_rmb_with_vat / 1.13, 2)
+            # Dynamic VAT Ex-Factory total (sum each spare's actual ex-VAT amount; never hardcode /1.13)
+            spares_total_rmb_ex_vat = round(
+                sum(float(s["unit_price_rmb_ex_vat"]) * float(s["quantity"]) for s in spares_data),
+                2,
+            )
             spares_total_profit_rmb = round(spares_total_rmb_ex_vat * (1.0 + (costing_profit_pct / 100.0)), 2)
-            spares_total_fob_usd = round(spares_total_profit_rmb / costing_usd_rate, 2)
+            spares_total_fob_usd = round(spares_total_profit_rmb / costing_usd_rate, 2) if costing_usd_rate > 0 else 0.0
             spares_total_cfr_usd = spares_total_fob_usd
-            spares_net_wt = round(sum(s["net_weight"] for s in spares_data) or 30.0, 2)
-            spares_gr_wt = round(sum(s["gross_weight"] for s in spares_data) or 31.0, 2)
+            spares_net_wt = round(sum(s["net_weight"] for s in spares_data), 2)
+            spares_gr_wt = round(sum(s["gross_weight"] for s in spares_data), 2)
 
             consolidated_spares_item = {
                 "sr_no": len(machines_data) + 1,
@@ -1951,8 +2006,14 @@ class SaleService:
                 c_rmb_vat.alignment = al_right
                 c_rmb_vat.number_format = "#,##0.00"
 
-                # Col 9: Unit Price(RMB) Excluding VAT = H{curr_row}/1.13
-                c_rmb_ex = ws_ci.cell(curr_row, 9, f"=H{curr_row}/1.13")
+                # Col 9: Unit Price(RMB) Excluding VAT (dynamic VAT divisor per MODULE_SALE_PROCESS.md §6.3)
+                if is_spare_row and data.get("spare_items"):
+                    spares_sum_row = len(data["spare_items"]) + 2
+                    c_rmb_ex = ws_ci.cell(curr_row, 9, f"=Spares!G{spares_sum_row}")
+                else:
+                    item_vat_pct = float(item.get("vat_rate") or 0.0)
+                    vat_divisor = round(1.0 + (item_vat_pct / 100.0), 4) if item_vat_pct > 0 else 1.0
+                    c_rmb_ex = ws_ci.cell(curr_row, 9, f"=H{curr_row}/{vat_divisor}")
                 c_rmb_ex.alignment = al_right
                 c_rmb_ex.number_format = "#,##0.00"
 
@@ -1967,11 +2028,11 @@ class SaleService:
                 c_fob.alignment = al_right
                 c_fob.number_format = "$#,##0.000"
 
-                # Col 12: Freight, Local charges, COC (spares have zero container freight)
+                # Col 12: Freight, Local charges, COC (spares have zero container freight; guard E=0)
                 if is_spare_row:
                     c_fr = ws_ci.cell(curr_row, 12, 0.0)
                 else:
-                    c_fr = ws_ci.cell(curr_row, 12, f"=($L$13*O{curr_row})/E{curr_row}")
+                    c_fr = ws_ci.cell(curr_row, 12, f"=IF(E{curr_row}>0,($L$13*O{curr_row})/E{curr_row},0)")
                 c_fr.alignment = al_right
                 c_fr.number_format = "$#,##0.000"
 
@@ -2015,8 +2076,8 @@ class SaleService:
         total_row = curr_row
 
         if mode == "internal":
-            # Set cell L13 formula with total container CBM cell reference:
-            ws_ci["L13"] = f"=({ocean_fr}+{local_coc})/O{total_row}"
+            # Set cell L13 formula with total container CBM cell reference (guard against #DIV/0!):
+            ws_ci["L13"] = f"=IF(O{total_row}>0,({ocean_fr}+{local_coc})/O{total_row},0)"
             ws_ci["L13"].font = f_bold
             ws_ci["L13"].alignment = al_right
             ws_ci["L13"].border = b_all
@@ -2189,8 +2250,8 @@ class SaleService:
                 c_sp_qty.alignment = al_right
                 c_sp_qty.number_format = "#,##0"
 
-                # Col 4: Unit Price in USD = I{sp_row}/C{sp_row}
-                c_sp_usd = ws_spares.cell(sp_row, 4, f"=I{sp_row}/C{sp_row}")
+                # Col 4: Unit Price in USD = IF(C>0, I/C, 0)
+                c_sp_usd = ws_spares.cell(sp_row, 4, f"=IF(C{sp_row}>0,I{sp_row}/C{sp_row},0)")
                 c_sp_usd.alignment = al_right
                 c_sp_usd.number_format = "$#,##0.00"
 
@@ -2204,23 +2265,25 @@ class SaleService:
                 c_sp_tot_vat.alignment = al_right
                 c_sp_tot_vat.number_format = "#,##0.00"
 
-                # Col 7: Total Price in RMB excluding VAT = F{sp_row}/1.13
-                c_sp_tot_ex = ws_spares.cell(sp_row, 7, f"=F{sp_row}/1.13")
+                # Col 7: Total Price in RMB excluding VAT (dynamic VAT divisor)
+                sp_vat_pct = float(sp.get("vat_rate") or 0.0)
+                sp_vat_div = round(1.0 + (sp_vat_pct / 100.0), 4) if sp_vat_pct > 0 else 1.0
+                c_sp_tot_ex = ws_spares.cell(sp_row, 7, f"=F{sp_row}/{sp_vat_div}")
                 c_sp_tot_ex.alignment = al_right
                 c_sp_tot_ex.number_format = "#,##0.00"
 
-                # Col 8: Including Profit 3% = G{sp_row}*profit_factor
+                # Col 8: Including Profit = G{sp_row}*profit_factor
                 c_sp_prof = ws_spares.cell(sp_row, 8, f"=G{sp_row}*{profit_factor}")
                 c_sp_prof.alignment = al_right
                 c_sp_prof.number_format = "#,##0.00"
 
-                # Col 9: FOB PRICE (USD Conversion @6.7) = H{sp_row}/usd_rate
+                # Col 9: FOB PRICE (USD Conversion) = H{sp_row}/usd_rate
                 c_sp_fob = ws_spares.cell(sp_row, 9, f"=H{sp_row}/{usd_rate}")
                 c_sp_fob.alignment = al_right
                 c_sp_fob.number_format = "$#,##0.00"
 
-                # Col 10: FOB Unit Price = I{sp_row}/C{sp_row}
-                c_sp_fob_u = ws_spares.cell(sp_row, 10, f"=I{sp_row}/C{sp_row}")
+                # Col 10: FOB Unit Price = IF(C>0, I/C, 0)
+                c_sp_fob_u = ws_spares.cell(sp_row, 10, f"=IF(C{sp_row}>0,I{sp_row}/C{sp_row},0)")
                 c_sp_fob_u.alignment = al_right
                 c_sp_fob_u.number_format = "$#,##0.00"
 
@@ -2233,9 +2296,9 @@ class SaleService:
 
             last_sp_row = sp_row - 1
 
-            # Summary row in Spares sheet
+            # Summary row in Spares sheet (sum per-item ex-VAT column instead of hardcoded /1.13)
             ws_spares.cell(sp_row, 6, f"=SUM(F{start_sp_row}:F{last_sp_row})")
-            ws_spares.cell(sp_row, 7, f"=F{sp_row}/1.13")
+            ws_spares.cell(sp_row, 7, f"=SUM(G{start_sp_row}:G{last_sp_row})")
             ws_spares.cell(sp_row, 8, f"=G{sp_row}*{profit_factor}")
             ws_spares.cell(sp_row, 9, f"=SUM(I{start_sp_row}:I{last_sp_row})")
 

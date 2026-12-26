@@ -289,3 +289,18 @@ When auto-loading a consignment column (`extract_consignment_items`) or adding a
   - Added dialect-safe row locking (`FOR UPDATE` on PostgreSQL) on `update_order()`, `update_status()`, and `dispatch_order()`.
 - **Notification Currency Accuracy (`AUD-049` — `sales/service.py`):**
   - Replaced hardcoded `₹` in sale-order notification messages with the order's actual currency symbol (`¥` / `$` / `₹`).
+
+---
+
+## Doc-Driven Audit & Accuracy Hardening (2026-12-25)
+
+- **Packing List Weight, Strict Zero-Fallback, Dynamic VAT & HSN Fixes (`sales/service.py`, `SaleProcessDetailModal.tsx`, `SaleProcessForm.tsx`):**
+  - Fixed Packing List weight calculation in `get_trade_document_details()` to multiply `packaging_net_weight` / `packaging_gross_weight` (per-carton weights) by `packages` (cartons) per §5 (`196 pcs / 98 per box * 56 kg = 112 kg`), using per-unit `product.weight * qty` only as fallback.
+  - Enforced the documented Strict Zero-Fallback rule in `get_trade_document_details()` (unpurchased items keep `unit_price_rmb_with_vat = 0.0`, `unit_price_rmb_ex_vat = 0.0`, `supplier_name = "—"` instead of substituting `product.supplier_name` or `unit_rmb / 1.13`).
+  - Resolved `hs_code` from `Product.hsn_id -> HsnCode.code` (never `product.barcode`), removed dummy `30.0`/`31.0` spares weights, and aligned RMB→USD conversion with `order.usd_exchange_rate` / `cfr_price_usd`.
+  - Replaced hardcoded `/1.13` and `|| 13.0` VAT coercions across `export_trade_documents_excel()`, `get_trade_document_details()`, `SaleProcessForm.tsx`, and `SaleProcessDetailModal.tsx` Spares tab with each item's actual VAT divisor (`1 + vat_rate / 100`) and dynamic `profit_percent`; guarded Excel `L13` and freight/unit formulas against `#DIV/0!` (`IF(O...>0,...,0)`).
+  - Forwarded `usd_rate` and `profit_percent` query params on `GET /sales/products/{product_id}/costing-info`.
+- **Atomic Dispatch, Workflow Alignment, Numbering & Security (`stock/service.py`, `sales/service.py`, `sales/repository.py`, `sales/schemas.py`, `SaleProcessDetailModal.tsx`, `SaleProcessList.tsx`, `SaleProcessOutwardModal.tsx`, `saleProcessCache.ts`):**
+  - `create_order()` always initializes status to `"pending"` per §13.1; `dispatch_order()` passes `auto_commit=False` to `StockMovementService.create_movement()` (single atomic transaction) and preserves `unit_rate` from `order.items` on UI dispatch; `SaleRepository.generate_order_no()` uses Postgres advisory lock + `MAX` suffix scan; added `ge=0`/`gt=0`/`min_length=1` bounds on `SaleOrderUpdate` and `unit_rate` on `SaleOrderDispatchItem`.
+  - Aligned `SaleProcessDetailModal.tsx` workflow buttons with §13 (`Confirm Order`, `Revert to Pending`, `Outward / Dispatch Stock`, `LR Received / Complete`, `Cancel Order` gated on `pending`/`confirmed`, all wrapped in `<Can permission="sale_process.approve">`), fixed `getStatusBadge("confirmed")`, fixed print Freight key (`it.freight_unit_usd`) + HTML-escaped all print interpolations (`escapeHtml`).
+  - Fixed `SaleProcessList.tsx` inline Dispatch permission to `sale_process.approve` and immediate cache painting on tab/filter switch; reset logistics fields in `SaleProcessOutwardModal.tsx`; fixed `SaleProcessForm.tsx` `updateItem` quantity CBM recalculation; and stopped `updateSaleOrderInCache` from unshifting into unrelated filter caches.

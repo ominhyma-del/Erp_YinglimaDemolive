@@ -29,7 +29,11 @@ import type {
   LocalPurchasePayload,
   SheetConsignmentLookup,
 } from "@/types/localPurchase";
-import { getLocalPurchaseDetailCache, updateLocalPurchaseInCache } from "@/lib/localPurchaseCache";
+import {
+  getLocalPurchaseDetailCache,
+  updateLocalPurchaseInCache,
+  openFreshLocalPurchaseBill,
+} from "@/lib/localPurchaseCache";
 
 // Fast in-memory cache across navigation for instant 0ms dropdown render
 let cachedCompaniesList: Array<{ id: string; name: string; branches?: any[] }> | null = null;
@@ -276,6 +280,21 @@ export function LocalPurchaseFormPage() {
     setBillFileUrl(data.bill_file_url || null);
     if (data.items && data.items.length > 0) {
       setItems(data.items);
+    }
+    if (data.planning_column_id) {
+      void (async () => {
+        try {
+          const res = await apiGet<any>(`/purchases/local/consignments/${data.planning_column_id}/items`);
+          const rawList = Array.isArray(res.data?.items)
+            ? res.data.items
+            : Array.isArray(res.data)
+            ? res.data
+            : [];
+          setConsignmentRawItems(rawList);
+        } catch {
+          // ignore background consignment search hydration error
+        }
+      })();
     }
   }, []);
 
@@ -2088,10 +2107,15 @@ export function LocalPurchaseFormPage() {
 
                   {billFileUrl && !billUploading && (
                     <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                      <a
-                        href={billFileUrl}
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEdit && id) {
+                            void openFreshLocalPurchaseBill(id, billFileUrl);
+                          } else {
+                            window.open(billFileUrl, "_blank", "noopener,noreferrer");
+                          }
+                        }}
                         style={{
                           background: "#ecfdf5",
                           color: "#059669",
@@ -2105,13 +2129,12 @@ export function LocalPurchaseFormPage() {
                           alignItems: "center",
                           gap: "5px",
                           whiteSpace: "nowrap",
-                          textDecoration: "none",
                           boxSizing: "border-box",
                         }}
                         title="Open / Download Invoice PDF from Supabase Storage"
                       >
                         📄 View / Download Bill
-                      </a>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2139,7 +2162,7 @@ export function LocalPurchaseFormPage() {
                 {billFileUrl ? (
                   <span style={{ fontSize: "11px", color: "#059669", fontWeight: 600, marginTop: "4px", display: "block" }}>
                     ✓ Attached in Supabase Storage:{" "}
-                    {decodeURIComponent(billFileUrl.split("/").pop() || "invoice.pdf").replace(/^[a-f0-9]{12}_/i, "")}
+                    {decodeURIComponent((billFileUrl.split("?")[0] || "").split("/").pop() || "invoice.pdf").replace(/^[a-f0-9]{12,32}_/i, "")}
                   </span>
                 ) : (
                   <span style={{ fontSize: "11px", color: "#64748b", marginTop: "4px", display: "block" }}>

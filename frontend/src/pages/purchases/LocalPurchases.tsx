@@ -22,6 +22,7 @@ import {
   setLocalPurchasesListCache,
   removeLocalPurchaseFromCache,
   updateLocalPurchaseInCache,
+  openFreshLocalPurchaseBill,
 } from "@/lib/localPurchaseCache";
 import { LocalPurchaseDetailModal } from "./LocalPurchaseDetailModal";
 import { LocalPurchaseInwardModal } from "./LocalPurchaseInwardModal";
@@ -834,11 +835,9 @@ export function LocalPurchasesPage() {
                               {p.invoice_no}
                             </button>
                             {p.bill_file_url && (
-                              <a
-                                href={p.bill_file_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                download
+                              <button
+                                type="button"
+                                onClick={() => void openFreshLocalPurchaseBill(p.id, p.bill_file_url)}
                                 title="Download bill file from Supabase"
                                 style={{
                                   display: "inline-flex",
@@ -851,11 +850,11 @@ export function LocalPurchasesPage() {
                                   border: "1px solid #a7f3d0",
                                   borderRadius: "4px",
                                   padding: "1px 6px",
-                                  textDecoration: "none",
+                                  cursor: "pointer",
                                 }}
                               >
                                 📥 Bill
-                              </a>
+                              </button>
                             )}
                           </div>
                           <span style={{ fontSize: "11px", color: "#64748b" }}>{p.invoice_date}</span>
@@ -1177,7 +1176,7 @@ export function LocalPurchasesPage() {
                                         ⏳ Mark as Pending
                                       </button>
                                     )}
-                                    {hasPermission("local_purchase.inward") && (
+                                    {(p.status || "Pending") === "Confirmed" && hasPermission("local_purchase.inward") && (
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -1221,12 +1220,12 @@ export function LocalPurchasesPage() {
                                   </div>
                                 )}
                               {p.bill_file_url ? (
-                                <a
-                                  href={p.bill_file_url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  download
-                                  onClick={() => setOpenActionId(null)}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenActionId(null);
+                                    void openFreshLocalPurchaseBill(p.id, p.bill_file_url);
+                                  }}
                                   style={{
                                     width: "100%",
                                     boxSizing: "border-box",
@@ -1241,14 +1240,13 @@ export function LocalPurchasesPage() {
                                     display: "flex",
                                     alignItems: "center",
                                     gap: "6px",
-                                    textDecoration: "none",
                                     fontWeight: 600,
                                   }}
                                   onMouseEnter={(e) => (e.currentTarget.style.background = "#ecfdf5")}
                                   onMouseLeave={(e) => (e.currentTarget.style.background = "none")}
                                 >
                                   📥 Download Bill
-                                </a>
+                                </button>
                               ) : (
                                 <button
                                   type="button"
@@ -1276,7 +1274,7 @@ export function LocalPurchasesPage() {
                                   📥 Download Bill (None)
                                 </button>
                               )}
-                              {hasPermission("local_purchase.update") && (
+                              {!isAlreadyInwarded && hasPermission("local_purchase.update") && (
                               <button
                                 type="button"
                                 onClick={() => {

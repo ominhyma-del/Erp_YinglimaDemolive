@@ -307,15 +307,85 @@ class LocalPurchaseService:
             logger.warning(f"Failed to dispatch local_purchase_created notification: {e}")
         return created
 
+    async def _has_recorded_finance_payments(self, purchase_id: uuid.UUID) -> bool:
+        """Return True if any non-deleted FinancePayment exists for this Local Purchase."""
+        try:
+            from app.finance.models import FinancePayment
+
+            res = await self.session.execute(
+                select(FinancePayment.id).where(
+                    FinancePayment.source_type == "local_purchase",
+                    FinancePayment.source_id == purchase_id,
+                    FinancePayment.deleted_at.is_(None),
+                ).limit(1)
+            )
+            return res.scalars().first() is not None
+        except Exception:
+            return False
+
+    async def get_fresh_bill_url(self, purchase_id: uuid.UUID) -> str:
+        """Generate a fresh signed Supabase URL for a Local Purchase's private bill document."""
+        from urllib.parse import unquote, urlparse
+        from app.common.storage import create_signed_url
+
+        purchase = await self.get_purchase(purchase_id)
+        raw_url = (purchase.bill_file_url or "").strip()
+        if not raw_url:
+            raise NotFoundException("No bill document is attached to this local purchase.")
+
+        # Extract filename from Supabase signed / public / authenticated URL and re-sign freshly
+        parsed = urlparse(raw_url)
+        path = unquote(parsed.path or "")
+        marker = "/purchase-bills/"
+        if marker in path:
+            object_name = path.split(marker, 1)[1].lstrip("/")
+            if object_name:
+                fresh = await create_signed_url("purchase-bills", object_name, expires_in=3600)
+                if fresh:
+                    return fresh
+
+        return raw_url
+
     async def update_purchase(
         self,
         purchase_id: uuid.UUID,
         payload: LocalPurchaseUpdate,
     ) -> LocalPurchase:
         """Update existing local purchase and recalculate rates."""
-        purchase = await self.repo.get_with_items(purchase_id)
+        lock_stmt = (
+            select(LocalPurchase)
+            .options(selectinload(LocalPurchase.items))
+            .where(LocalPurchase.id == purchase_id, LocalPurchase.deleted_at.is_(None))
+        )
+        if self.session.bind and self.session.bind.dialect.name != "sqlite":
+            lock_stmt = lock_stmt.with_for_update()
+        purchase = (await self.session.execute(lock_stmt)).scalars().first()
         if not purchase:
             raise NotFoundException(f"Local purchase with id {purchase_id} not found.")
+
+        is_inwarded = (purchase.status or "").strip().lower() == "inwarded" or purchase.stock_movement_id is not None
+        if is_inwarded:
+            # Allow attaching/updating bill document or remarks on an inwarded PO,
+            # but strictly block mutating financial totals, supplier, expenses, status, or line items.
+            disallowed_fields = (
+                payload.model_fields_set
+                - {"bill_file_url", "remarks", "status"}
+            )
+            status_changed = payload.status is not None and payload.status.strip().lower() != "inwarded"
+            if disallowed_fields or status_changed:
+                raise BadRequestException(
+                    f"Cannot edit local purchase '{purchase.invoice_no}': it has already been inwarded into stock"
+                    + (f" under slip {purchase.stock_movement_number}" if purchase.stock_movement_number else "")
+                    + ". Cancel or delete the inward stock movement first."
+                )
+
+        # Validate supplier_id if changed
+        if payload.supplier_id is not None and payload.supplier_id != purchase.supplier_id:
+            sup_res = await self.session.execute(
+                select(Supplier.id).where(Supplier.id == payload.supplier_id, Supplier.deleted_at.is_(None))
+            )
+            if sup_res.scalars().first() is None:
+                raise BadRequestException(f"Supplier with id '{payload.supplier_id}' does not exist.")
 
         # Update scalar fields if provided
         if payload.organization_id is not None:
@@ -353,12 +423,17 @@ class LocalPurchaseService:
             purchase.remarks = payload.remarks
         if payload.status is not None:
             new_st = payload.status.strip()
-            if (purchase.status == "Inwarded" or purchase.stock_movement_id is not None) and new_st != "Inwarded":
+            if is_inwarded and new_st.lower() != "inwarded":
                 raise BadRequestException("Cannot change status of an already inwarded local purchase.")
             if new_st.lower() == "inwarded" and purchase.stock_movement_id is None:
                 raise BadRequestException("Use the Inward action to mark a local purchase as Inwarded and record warehouse stock.")
             if new_st.lower() not in ("pending", "confirmed", "cancelled", "inwarded"):
                 raise BadRequestException(f"Unsupported local purchase status: {payload.status}")
+            if new_st.lower() in ("pending", "cancelled") and (purchase.status or "").strip().lower() != new_st.lower():
+                if await self._has_recorded_finance_payments(purchase.id):
+                    raise BadRequestException(
+                        f"Cannot change status of local purchase '{purchase.invoice_no}' to '{new_st}' because supplier payments are already recorded in Finance."
+                    )
             purchase.status = new_st
 
         packing = payload.packing_forwarding if payload.packing_forwarding is not None else purchase.packing_forwarding
@@ -449,6 +524,16 @@ class LocalPurchaseService:
             purchase.items_total_landing = calc_result["items_total_landing"]
             purchase.total_quantity = calc_result["total_quantity"]
 
+            if payload.invoice_total_value is not None and purchase.items:
+                items_gross = round(purchase.items_total_basic + purchase.items_total_vat, 2)
+                diff = round(abs(float(purchase.invoice_total_value) - items_gross), 2)
+                if diff > 0.05:
+                    raise BadRequestException(
+                        f"Invoice reconciliation discrepancy detected: entered invoice total ({purchase.invoice_total_value}) "
+                        f"differs from calculated items total with VAT ({items_gross}) by {diff}. "
+                        "Please reconcile line items and VAT before saving."
+                    )
+
             # Update existing items in-place
             for idx, i in enumerate(purchase.items):
                 itm = calc_result["items"][idx]
@@ -467,7 +552,7 @@ class LocalPurchaseService:
         return purchase
 
     async def delete_purchase(self, purchase_id: uuid.UUID) -> None:
-        """Soft delete a local purchase only if it has not been inwarded into warehouse stock (AUD-045)."""
+        """Soft delete a local purchase only if it has not been inwarded into warehouse stock and has no recorded payments (AUD-045)."""
         purchase = await self.repo.get_with_items(purchase_id)
         if not purchase:
             raise NotFoundException(f"Local purchase with id {purchase_id} not found.")
@@ -476,6 +561,10 @@ class LocalPurchaseService:
                 f"Cannot delete local purchase '{purchase.invoice_no}': it has already been inwarded into stock"
                 + (f" under slip {purchase.stock_movement_number}" if purchase.stock_movement_number else "")
                 + ". Cancel or delete the inward stock movement first."
+            )
+        if await self._has_recorded_finance_payments(purchase.id):
+            raise BadRequestException(
+                f"Cannot delete local purchase '{purchase.invoice_no}': supplier payments are already recorded in Finance."
             )
         await self.repo.delete(purchase)
 
@@ -510,6 +599,11 @@ class LocalPurchaseService:
                 msg += f" under slip {purchase.stock_movement_number}"
             raise BadRequestException(msg)
 
+        if (purchase.status or "").strip().lower() != "confirmed":
+            raise BadRequestException(
+                f"Only 'Confirmed' local purchases can be inwarded into warehouse stock (current status: '{purchase.status}')."
+            )
+
         # Build line items for StockMovement
         items_to_inward: list[StockMovementItemCreate] = []
 
@@ -520,10 +614,8 @@ class LocalPurchaseService:
                 exp = float(getattr(itm, "expected_quantity", 0.0) or 0.0)
                 if dmg > 0 and qty == exp and qty > 0:
                     accepted_qty = max(0.0, qty - dmg)
-                elif qty > 0:
-                    accepted_qty = qty
                 else:
-                    accepted_qty = max(0.0, exp - dmg)
+                    accepted_qty = max(0.0, qty)
 
                 items_to_inward.append(
                     StockMovementItemCreate(
@@ -576,9 +668,10 @@ class LocalPurchaseService:
             data=movement_payload,
             created_by_id=created_by_id,
             created_by_name=created_by_name,
+            auto_commit=False,
         )
 
-        # Update Local Purchase status and link movement
+        # Update Local Purchase status and link movement atomically in the same transaction
         purchase.status = "Inwarded"
         purchase.stock_movement_id = movement.id
         purchase.stock_movement_number = movement.movement_no
@@ -1386,7 +1479,7 @@ class LocalPurchaseService:
                 })
             else:
                 items.append({
-                    "product_id": str(uuid.uuid4()),
+                    "product_id": None,
                     "product_name": r.label,
                     "product_code": None,
                     "hsn_code": None,

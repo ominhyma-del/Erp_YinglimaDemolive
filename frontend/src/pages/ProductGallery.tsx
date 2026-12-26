@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { AppShell } from "@/components/AppShell";
 import { SideDrawer, DetailFieldGrid } from "@/components/SideDrawer";
 import { SearchableFilterDropdown } from "@/components/SearchableDropdown";
@@ -383,6 +383,7 @@ export function ProductGalleryPage() {
   // Phase 7: keyed by "productId:photoIndex" so deleting one photo never
   // disables the delete control for another photo/product.
   const { isPending: isPhotoDeletePending, guard: guardPhotoDelete } = usePendingGuard<string>();
+  const galleryReqSeqRef = useRef(0);
 
   useEffect(() => {
     const handleNavActiveClick = (e: Event) => {
@@ -411,6 +412,7 @@ export function ProductGalleryPage() {
   }, [categoryFilter, subCategoryFilter, brandFilter]);
 
   async function fetchGalleryData() {
+    const seq = ++galleryReqSeqRef.current;
     setLoading(true);
     try {
       const prodParams: Record<string, string> = {
@@ -424,43 +426,45 @@ export function ProductGalleryPage() {
       if (subCategoryFilter) prodParams.sub_category_id = subCategoryFilter;
       if (brandFilter) prodParams.brand_id = brandFilter;
 
-      if (canViewProducts) {
-        const prodQuery = new URLSearchParams(prodParams).toString();
-        const prodRes = await apiGet<Product[] | { items: Product[] }>(`/masters/products?${prodQuery}`);
-        let prodItems = Array.isArray(prodRes.data) ? prodRes.data : (prodRes.data?.items || []);
-        // Fallback: if has_images didn't return any, fetch standard page of 60 products
-        if (prodItems.length === 0 && !categoryFilter && !subCategoryFilter && !brandFilter) {
-          const fallbackRes = await apiGet<Product[] | { items: Product[] }>("/masters/products?page=1&page_size=60&sort_order=desc&status=active");
-          prodItems = Array.isArray(fallbackRes.data) ? fallbackRes.data : (fallbackRes.data?.items || []);
-        }
-        setProducts(prodItems);
-      } else {
-        setProducts([]);
-      }
+      const [prodItems, suppItems, quoteItems] = await Promise.all([
+        canViewProducts
+          ? (async () => {
+              const prodQuery = new URLSearchParams(prodParams).toString();
+              const prodRes = await apiGet<Product[] | { items: Product[] }>(`/masters/products?${prodQuery}`);
+              return Array.isArray(prodRes.data) ? prodRes.data : (prodRes.data?.items || []);
+            })()
+          : Promise.resolve([] as Product[]),
+        canViewSuppliers
+          ? (async () => {
+              const suppRes = await apiGet<Supplier[] | { items: Supplier[] }>("/suppliers?page=1&page_size=100&is_active=true");
+              return Array.isArray(suppRes.data) ? suppRes.data : (suppRes.data?.items || []);
+            })()
+          : Promise.resolve([] as Supplier[]),
+        canViewQuotations
+          ? (async () => {
+              try {
+                const quoteRes = await apiGet<QuotationDocument[]>("/inquiries/quotation-documents");
+                return Array.isArray(quoteRes.data) ? quoteRes.data : [];
+              } catch (qErr) {
+                console.warn("Failed to fetch quotation documents for gallery:", qErr);
+                return [] as QuotationDocument[];
+              }
+            })()
+          : Promise.resolve([] as QuotationDocument[]),
+      ]);
 
-      if (canViewSuppliers) {
-        const suppRes = await apiGet<Supplier[] | { items: Supplier[] }>("/suppliers?page=1&page_size=100&is_active=true");
-        const suppItems = Array.isArray(suppRes.data) ? suppRes.data : (suppRes.data?.items || []);
-        setSuppliers(suppItems);
-      } else {
-        setSuppliers([]);
-      }
-
-      if (canViewQuotations) {
-        try {
-          const quoteRes = await apiGet<QuotationDocument[]>("/inquiries/quotation-documents");
-          const quoteItems = Array.isArray(quoteRes.data) ? quoteRes.data : [];
-          setQuotationDocs(quoteItems);
-        } catch (qErr) {
-          console.warn("Failed to fetch quotation documents for gallery:", qErr);
-        }
-      } else {
-        setQuotationDocs([]);
-      }
+      if (galleryReqSeqRef.current !== seq) return;
+      setProducts(prodItems);
+      setSuppliers(suppItems);
+      setQuotationDocs(quoteItems);
     } catch (err) {
-      console.error("Failed to fetch gallery data:", err);
+      if (galleryReqSeqRef.current === seq) {
+        console.error("Failed to fetch gallery data:", err);
+      }
     } finally {
-      setLoading(false);
+      if (galleryReqSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }
 
@@ -598,8 +602,9 @@ export function ProductGalleryPage() {
       variant: "danger",
     });
     if (!confirmed) return;
-    const suppMedia = getSupplierMedia(supp);
-    const updatedRaw = suppMedia.filter((u) => u !== mediaUrl);
+    const remainingMedia = getSupplierMedia(supp).filter((u) => u !== mediaUrl);
+    const preservedFolders = getSupplierFolderLinks(supp);
+    const updatedRaw = [...remainingMedia, ...preservedFolders];
     const updatedPayload = {
       visit_media: updatedRaw.length ? updatedRaw : null,
     };
@@ -1965,7 +1970,8 @@ export function ProductGalleryPage() {
 
             const deleteKey = count === 1 ? `supp:${supp.id}:${indicesToDelete[0]}` : `supp:${supp.id}:bulk-delete`;
             await guardPhotoDelete(deleteKey, async () => {
-              const updatedRaw = suppMedia.filter((_, idx) => !indicesToDelete.includes(idx));
+              const remainingMedia = suppMedia.filter((_, idx) => !indicesToDelete.includes(idx));
+              const updatedRaw = [...remainingMedia, ...suppFolderLinks];
               try {
                 const updatedPayload = {
                   visit_media: updatedRaw.length ? updatedRaw : null,

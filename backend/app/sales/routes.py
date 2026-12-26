@@ -183,11 +183,18 @@ async def get_product_costing_info(
     product_id: uuid.UUID,
     request: Request,
     quantity: float = Query(default=1.0, ge=0.01),
+    usd_rate: float = Query(default=6.70, gt=0),
+    profit_percent: float = Query(default=3.0, ge=0),
     service: SaleService = Depends(get_sale_service),
     current_user: CurrentUser = Depends(require_permission("sale_process.view")),
 ) -> dict:
     req_id = getattr(request.state, "request_id", "-") if request else "-"
-    data = await service.get_product_costing_info(product_id, quantity)
+    data = await service.get_product_costing_info(
+        product_id,
+        quantity,
+        usd_rate=usd_rate,
+        profit_percent=profit_percent,
+    )
     return build_success_response(data=data, request_id=req_id)
 
 

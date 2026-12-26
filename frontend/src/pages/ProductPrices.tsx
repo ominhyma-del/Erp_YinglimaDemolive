@@ -115,10 +115,17 @@ interface ProductPriceCacheEntry {
   timestamp: number;
 }
 const productPriceListCache = new Map<string, ProductPriceCacheEntry>();
+let productPriceListCacheUserId: string | null = null;
 
 export function ProductPricesPage() {
-  const { hasPermission } = useAuth();
+  const { hasPermission, profile } = useAuth();
   const confirm = useConfirm();
+  const currentUserId = profile?.id ?? null;
+  if (productPriceListCacheUserId !== currentUserId) {
+    productPriceListCache.clear();
+    productPriceListCacheUserId = currentUserId;
+  }
+  const fetchPricesSeqRef = useRef(0);
   // Query Filters & Pagination State
   const initialCache = productPriceListCache.get("default");
   const [items, setItems] = useState<ProductPriceRow[]>(() => initialCache?.items || []);
@@ -503,15 +510,34 @@ export function ProductPricesPage() {
     if (pricingStatusFilter === "priced") params.has_price = "true";
     else if (pricingStatusFilter === "unpriced") params.has_price = "false";
 
+    const isDefaultUnfilteredQuery =
+      !debouncedSearch.trim() &&
+      !categoryFilter &&
+      !subCategoryFilter &&
+      !brandFilter &&
+      pricingStatusFilter === "all" &&
+      page === 1 &&
+      pageSize === 50 &&
+      sortBy === "product_name_tally" &&
+      sortDir === "asc";
+
     const queryKey = toQueryString(params);
-    const cached = productPriceListCache.get(queryKey) || productPriceListCache.get("default");
-    if (!cached && items.length === 0) {
+    const cached =
+      productPriceListCache.get(queryKey) ||
+      (isDefaultUnfilteredQuery ? productPriceListCache.get("default") : undefined);
+    if (cached) {
+      setItems(cached.items);
+      setTotalItems(cached.totalItems);
+      setTotalPages(cached.totalPages);
+    } else {
       setLoading(true);
     }
+    const seq = ++fetchPricesSeqRef.current;
     setError(null);
     try {
-      const url = `/inventory/product-prices${toQueryString(params)}`;
+      const url = `/inventory/product-prices${queryKey}`;
       const { data, meta } = await apiGet<ProductPriceRow[]>(url);
+      if (fetchPricesSeqRef.current !== seq) return;
 
       const itemsList = data || [];
       const metaAny = meta as Record<string, any> | undefined;
@@ -528,16 +554,18 @@ export function ProductPricesPage() {
         totalPages: tPages,
         timestamp: Date.now(),
       });
-      productPriceListCache.set("default", {
-        items: itemsList,
-        totalItems: tItems,
-        totalPages: tPages,
-        timestamp: Date.now(),
-      });
+      if (isDefaultUnfilteredQuery) {
+        productPriceListCache.set("default", {
+          items: itemsList,
+          totalItems: tItems,
+          totalPages: tPages,
+          timestamp: Date.now(),
+        });
+      }
     } catch (err) {
-      setError(err);
+      if (fetchPricesSeqRef.current === seq) setError(err);
     } finally {
-      setLoading(false);
+      if (fetchPricesSeqRef.current === seq) setLoading(false);
     }
   }, [page, pageSize, debouncedSearch, categoryFilter, subCategoryFilter, brandFilter, pricingStatusFilter, sortBy, sortDir]);
 
@@ -739,6 +767,7 @@ export function ProductPricesPage() {
     setSavingLinkId(linkId);
     try {
       await apiPatch(`/inventory/product-prices/${linkId}`, { unit_price: num });
+      productPriceListCache.clear();
     } catch (err) {
       alert("Failed to update price: " + (err instanceof Error ? err.message : String(err)));
       loadProductSuppliers(productId);
@@ -897,7 +926,7 @@ export function ProductPricesPage() {
         productPriceListCache.clear();
         setItems((prev) =>
           prev.map((r) =>
-            r.product_id === productId && (isPref || !r.primary_link_id || priceNum <= (r.best_price ?? 999999))
+            r.product_id === productId && (isPref || !r.primary_link_id)
               ? { ...r, primary_link_id: res.data!.link_id, has_price: true }
               : r
           )
@@ -1030,7 +1059,7 @@ export function ProductPricesPage() {
         productPriceListCache.clear();
         setItems((prev) =>
           prev.map((r) =>
-            r.product_id === productId && (assignIsPreferred || !r.primary_link_id || priceVal <= (r.best_price ?? 999999))
+            r.product_id === productId && (assignIsPreferred || !r.primary_link_id)
               ? { ...r, primary_link_id: res.data!.link_id, has_price: true }
               : r
           )

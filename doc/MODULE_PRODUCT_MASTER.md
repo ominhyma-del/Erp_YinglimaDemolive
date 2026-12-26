@@ -3,7 +3,7 @@
 **System:** Yinglima_ERP  
 **Module:** Products Master, Prices & Gallery (`/masters/products`, `/inventory/product-prices`, `/product-gallery`)  
 **Status:** Active / Production Ready  
-**Last Updated:** 2026-11-18  
+**Last Updated:** 2026-12-22  
 
 ---
 
@@ -325,3 +325,13 @@ Inhyma and Yinglima maintain independent relational UUID namespaces. Products ar
 * **Changed-Only Foreign-Key Validation (`masters/products/service.py`):** `ProductService.update()` now validates only foreign keys that were actually supplied and changed (while preserving `sub_category` → `category` and `secondary_uom != uom` invariants), eliminating up to 7 redundant DB `SELECT` queries per edit.
 * **Background Shipment Planning Refresh (`planning/ws_manager.py`, `masters/products/routes.py`):** Added `refresh_planning_cells_in_background("product", product.id)` scheduled via FastAPI `BackgroundTasks` after `PATCH /masters/products/{id}` commits, so the user's edit returns immediately while affected Shipment Planning cells still recompute, commit in a dedicated session, and broadcast live updates right afterward. Direct service callers (`defer_planning_refresh=False` default) retain synchronous behavior.
 * **Clean Supplier `<option>` Markup (`Products.tsx`):** Replaced nested `<span>`/`<strong>` elements inside Supplier Brand `<option>` tags with plain text `searchLabel`, eliminating the React `validateDOMNesting` console warning in the Edit Product form.
+
+---
+
+## 20. Product Master, Prices & Gallery Hardening Pass (2026-12-22)
+* **Unified Search & Sort Fix (`masters/products/repository.py`):** Removed the duplicate `_apply_search` definition that had shadowed Supplier name/brand and `specification` search and injected an `ORDER BY relevance_rank` overriding user column sorting; merged UOM search and active-supplier (`deleted_at IS NULL`) filters into the single `_apply_search`.
+* **Manual CBM Preservation & Page-Scoped HSN Loading (`masters/products/service.py`):** `update()` now auto-recomputes `packaging_unit_cbm` only when dimension fields are modified and no explicit manual CBM is provided (so photo/status edits never overwrite manual CBM or zero it out); `list_paginated()` queries only the `hsn_ids` present on the current page instead of loading the full HSN table.
+* **Safe Delete, Sequential Inhyma Bulk Sync & Planning Refresh (`masters/products/routes.py`, `service.py`, `repository.py`, `trash/service.py`):** Moved `sync_product_to_inhyma(..., event_type="product.deleted")` to run *after* local `service.delete()` validation succeeds; switched `bulk_activate_products`/`bulk_deactivate_products` Inhyma sync from concurrent `asyncio.gather` on a shared `AsyncSession` to sequential per-product calls with Shipment Planning cell refresh; extended `is_referenced()` to check `InquiryItem`, `LocalPurchaseItem`, and `SaleOrderItem`; added duplicate `product_code` protection, Planning cell refresh, and `"products"` cache invalidation to `TrashService.restore_item`.
+* **Import/Export & Upload Hardening (`masters/products/service.py`, `validators.py`, `routes.py`, `Products.tsx`):** Passed `session=self.repository.session` to `run_import()` for per-row PostgreSQL `SAVEPOINT` isolation; enforced 20 MB upload cap and bulk live events on `POST /import`; guarded against trashed `product_code` collisions and prevented `update_existing=True` from mutating soft-deleted rows; removed `"Compliance & License Requirements"` from `specification` aliases and rejected invalid `status` strings; exported both active and inactive products in `export_file`; allowed `product.update` alongside `product.create` on `POST /upload-image`; fixed multi-image upload stale closure & `>5MB` index misalignment and added a request-sequence guard on `openProductDetailView` in `Products.tsx`.
+* **Product Gallery Folder-Link Preservation & Parallel Fetch (`ProductGallery.tsx`):** Preserved supplier inspection folder links (`getSupplierFolderLinks`) when deleting supplier visit photos (both quick-remove and drawer bulk delete), added `galleryReqSeqRef` to prevent out-of-order filter overwrites, removed the broken non-`has_images` fallback, and parallelized the 3 gallery media fetches.
+

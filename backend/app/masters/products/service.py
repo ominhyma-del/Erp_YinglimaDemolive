@@ -104,8 +104,13 @@ class ProductService:
             products, total = await self.repository.paginated_list(query)
         hsn_ids = {p.hsn_id for p in products if p.hsn_id}
         if hsn_ids:
-            hsns = await self.hsn_repository.list_all()
-            hsns_map = {h.id: h.code for h in hsns}
+            from sqlalchemy import select
+            from app.masters.hsn.models import HsnCode
+
+            hsn_res = await self.repository.session.execute(
+                select(HsnCode.id, HsnCode.code).where(HsnCode.id.in_(hsn_ids))
+            )
+            hsns_map = {row.id: row.code for row in hsn_res.all()}
             for p in products:
                 if p.hsn_id and p.hsn_id in hsns_map:
                     p.hsn_code = hsns_map[p.hsn_id]
@@ -120,8 +125,13 @@ class ProductService:
         products = await self.repository.list_all()
         hsn_ids = {p.hsn_id for p in products if p.hsn_id}
         if hsn_ids:
-            hsns = await self.hsn_repository.list_all()
-            hsns_map = {h.id: h.code for h in hsns}
+            from sqlalchemy import select
+            from app.masters.hsn.models import HsnCode
+
+            hsn_res = await self.repository.session.execute(
+                select(HsnCode.id, HsnCode.code).where(HsnCode.id.in_(hsn_ids))
+            )
+            hsns_map = {row.id: row.code for row in hsn_res.all()}
             for p in products:
                 if p.hsn_id and p.hsn_id in hsns_map:
                     p.hsn_code = hsns_map[p.hsn_id]
@@ -396,12 +406,18 @@ class ProductService:
             if "supplier_id" in fk_to_validate:
                 field_values["supplier_id"] = fk_to_validate["supplier_id"]
 
-        # Auto-compute CBM if dimensions updated
-        l = field_values.get("length_cm") if "length_cm" in field_values else (field_values.get("length") or product.length_cm or product.length)
-        w = field_values.get("width_cm") if "width_cm" in field_values else (field_values.get("width") or product.width_cm or product.width)
-        h = field_values.get("height_cm") if "height_cm" in field_values else (field_values.get("height") or product.height_cm or product.height)
-        if l is not None and w is not None and h is not None:
-            field_values["packaging_unit_cbm"] = round((float(l) * float(w) * float(h)) / 1000000.0, 6)
+        # Auto-compute CBM only when dimensions are updated and an explicit manual CBM wasn't provided
+        dim_keys = ("length_cm", "width_cm", "height_cm", "length", "width", "height")
+        if any(k in field_values for k in dim_keys) and not (
+            "packaging_unit_cbm" in field_values
+            and field_values["packaging_unit_cbm"] is not None
+            and float(field_values["packaging_unit_cbm"]) > 0
+        ):
+            l = field_values.get("length_cm") if "length_cm" in field_values else (field_values.get("length") or product.length_cm or product.length)
+            w = field_values.get("width_cm") if "width_cm" in field_values else (field_values.get("width") or product.width_cm or product.width)
+            h = field_values.get("height_cm") if "height_cm" in field_values else (field_values.get("height") or product.height_cm or product.height)
+            if l is not None and w is not None and h is not None and float(l) > 0 and float(w) > 0 and float(h) > 0:
+                field_values["packaging_unit_cbm"] = round((float(l) * float(w) * float(h)) / 1000000.0, 6)
 
         if "organization_ids" in field_values and field_values["organization_ids"] is not None:
             field_values["organization_ids"] = [str(x) for x in field_values["organization_ids"]]
@@ -450,6 +466,8 @@ class ProductService:
         )
         res = await self.repository.session.execute(stmt)
         products = list(res.scalars().all())
+        for p in products:
+            await refresh_planning_cells_for_record(self.repository.session, "product", p.id)
         await self.repository.session.commit()
         await self._invalidate_cache()
         for p in products:
@@ -493,6 +511,8 @@ class ProductService:
         )
         res = await self.repository.session.execute(stmt)
         products = list(res.scalars().all())
+        for p in products:
+            await refresh_planning_cells_for_record(self.repository.session, "product", p.id)
         await self.repository.session.commit()
         await self._invalidate_cache()
         for p in products:
@@ -680,19 +700,33 @@ class ProductService:
                     f"Product Code '{raw_product_code}' appears multiple times in the import file (in-file duplicate)."
                 )
 
-            # Check if Product Code already exists in DB
+            # Check if Product Code already exists in DB (including Trash)
             existing_code = None
             if raw_product_code:
-                existing_code = await self.repository.get_by_code(raw_product_code)
+                code_res = await self.repository.session.execute(
+                    select(Product).where(Product.product_code == raw_product_code)
+                )
+                existing_code = code_res.scalars().first()
+                if existing_code is not None and existing_code.deleted_at is not None:
+                    if raw_product_code.startswith("AUTO-"):
+                        raw_product_code = f"AUTO-{uuid.uuid4().hex[:8].upper()}"
+                        field_values["product_code"] = raw_product_code
+                        clean_code_key = raw_product_code.lower()
+                        existing_code = None
+                    else:
+                        raise ConflictException(
+                            f"Product Code '{raw_product_code}' already exists in Trash — restore or purge it first."
+                        )
 
-            # Check if Product Name already exists in DB
+            # Check if active Product Name already exists in DB (exclude soft-deleted Trash rows)
             existing_dup = None
             if product_name:
                 stmt_dup = select(Product).where(
+                    Product.deleted_at.is_(None),
                     or_(
                         Product.product_name_tally.ilike(product_name),
                         Product.product_name.ilike(product_name),
-                    )
+                    ),
                 )
                 res_dup = await self.repository.session.execute(stmt_dup)
                 existing_dup = res_dup.scalars().first()
@@ -749,16 +783,19 @@ class ProductService:
         seen_names: set[str] = set()
         seen_codes: set[str] = set()
         summary = await run_import(
-            rows, row_validator=validate_product_row, row_creator=_create
+            rows,
+            row_validator=validate_product_row,
+            row_creator=_create,
+            session=self.repository.session,
         )
         await self._invalidate_cache()
         return summary
 
     async def export_file(self, file_format: str) -> bytes:
-        """Export every product to CSV or XLSX bytes with clean, resolved business headers matching UI sequence."""
+        """Export every product (active and inactive) to CSV or XLSX bytes with clean, resolved business headers matching UI sequence."""
         from app.masters.company_list.models import MasterCompany
 
-        products = await self.repository.list_all()
+        products = await self.repository.list_all(active_only=False)
 
         # Batch resolve lookup names
         categories = {str(c.id): c.name for c in await self.category_repository.list(limit=2000)}

@@ -54,10 +54,10 @@ def validate_product_row(raw_row: dict[str, str], row_number: int) -> dict[str, 
     if not uom_code:
         raise BadRequestException(f"Row {row_number}: UOM (Unit of Measure) is required.")
 
-    # Auto-generate product code if omitted
+    # Auto-generate collision-resistant product code if omitted
     if not product_code:
-        import random
-        product_code = f"AUTO-{random.randint(10000, 99999)}"
+        import uuid as _uuid
+        product_code = f"AUTO-{_uuid.uuid4().hex[:8].upper()}"
 
     status_raw = _get_val(raw_row, "Status", "status") or "active"
     status_lower = status_raw.lower()
@@ -66,7 +66,9 @@ def validate_product_row(raw_row: dict[str, str], row_number: int) -> dict[str, 
     elif status_lower in ("inactive", "false", "0", "no", "i"):
         status = RecordStatus.INACTIVE
     else:
-        status = RecordStatus.ACTIVE
+        raise BadRequestException(
+            f"Row {row_number}: Status must be 'Active' or 'Inactive', got {status_raw!r}."
+        )
 
     pack_qty = _parse_optional_float_aliases(raw_row, "Pack. Qty", "Packaging Quantity", "packaging_quantity", "pack_qty", row_number=row_number)
     net_wt = _parse_optional_float_aliases(raw_row, "Pack. Net Weight", "Packaging Net Weight (kg)", "packaging_net_weight", "Pack.Net.Weight", row_number=row_number)
@@ -93,7 +95,7 @@ def validate_product_row(raw_row: dict[str, str], row_number: int) -> dict[str, 
     elif cbm is not None and cbm <= 0:
         cbm = None
 
-    spec = _get_val(raw_row, "Specification", "specification", "Compliance & License Requirements", "Product Specification")
+    spec = _get_val(raw_row, "Specification", "specification", "Product Specification")
     desc = _get_val(raw_row, "Description", "description")
     license_req = _get_val(raw_row, "Compliance & License Requirements", "license_certificate_required")
     supplier_name = _get_val(raw_row, "Supplier Brand", "Brand of Supplier", "Primary Supplier", "primary_supplier", "Supplier", "supplier_name", "Supplier Name", "Supplier (Primary)")

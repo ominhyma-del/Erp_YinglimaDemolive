@@ -608,7 +608,7 @@ export function SaleProcessFormPage() {
 
         const mappedItems: SaleOrderItem[] = (data.items || []).map((it: ExtractedConsignmentItem) => {
           const qty = Number(it.quantity) || 0;
-          const taxPct = Number(it.vat_rate) || 13.0;
+          const taxPct = it.vat_rate != null ? Number(it.vat_rate) : 0.0;
           const cfrUsd = Number(it.cfr_price_usd) || 0;
           const rmbWithVat = Number(it.unit_price_rmb_with_vat) || 0;
           const rmbExVat =
@@ -871,7 +871,7 @@ export function SaleProcessFormPage() {
 
       return prev.map((it) => {
         const qty = Number(it.quantity) || 0;
-        const vatPct = Number(it.tax_percent) || 13.0;
+        const vatPct = it.tax_percent != null ? Number(it.tax_percent) : 0.0;
         const rmbWithVat = Number(it.unit_price_rmb_with_vat) || 0;
         const rmbExVat =
           rmbWithVat > 0
@@ -932,7 +932,16 @@ export function SaleProcessFormPage() {
         const fobUsd = usdExchangeRate > 0 ? Math.round((priceWithProfit / usdExchangeRate) * 10000) / 10000 : 0;
 
         let lineCbm = Number(target.total_cbm) || 0;
-        if (field !== "total_cbm") {
+        if (field === "quantity") {
+          const prevQty = Number(next[index].quantity) || 0;
+          const prevCbm = Number(next[index].total_cbm) || 0;
+          const cbmUnit = Number(target.cbm_per_unit) || 0;
+          if (prevQty > 0 && prevCbm > 0) {
+            lineCbm = Math.round(((prevCbm / prevQty) * qty) * 10000) / 10000;
+          } else {
+            lineCbm = Math.round(cbmUnit * qty * 10000) / 10000;
+          }
+        } else if (field !== "total_cbm") {
           const cbmUnit = Number(target.cbm_per_unit) || 0;
           lineCbm = target.total_cbm && target.total_cbm > 0 ? target.total_cbm : Math.round(cbmUnit * qty * 10000) / 10000;
         } else {

@@ -206,8 +206,23 @@ async def upload_bill(
     )
 
 
-@router.get("/export", summary="Export local purchases to Excel (.xlsx)")
+@router.get("/{purchase_id}/bill-url", summary="Get fresh signed URL for attached Local Purchase bill")
+async def get_local_purchase_bill_url(
+    purchase_id: uuid.UUID,
+    request: Request,
+    service: LocalPurchaseService = Depends(get_service),
+    _current_user: CurrentUser = Depends(require_permission("local_purchase.view")),
+) -> dict:
+    fresh_url = await service.get_fresh_bill_url(purchase_id)
+    return build_success_response(
+        data={"bill_file_url": fresh_url},
+        request_id=getattr(request.state, "request_id", "-"),
+    )
+
+
+@router.get("/export", summary="Export local purchases to Excel (.xlsx) or CSV (.csv)")
 async def export_local_purchases(
+    format: str = Query(default="xlsx"),
     search: str | None = Query(default=None),
     supplier_id: uuid.UUID | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -227,6 +242,57 @@ async def export_local_purchases(
         limit=10000,
         offset=0,
     )
+    fmt = (format or "xlsx").strip().lower()
+    if fmt == "csv":
+        import csv
+        import io
+        from app.masters.import_export import neutralize_spreadsheet_cell
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Invoice No",
+            "Invoice Date",
+            "Organization",
+            "Branch",
+            "Consignment",
+            "Supplier",
+            "Currency",
+            "Invoice Total",
+            "Basic Total",
+            "VAT Total",
+            "Total Expenses",
+            "Total Landing",
+            "Items Count",
+            "Status",
+            "Remarks",
+        ])
+        for rec in records:
+            writer.writerow([
+                neutralize_spreadsheet_cell(rec.invoice_no),
+                rec.invoice_date.isoformat() if rec.invoice_date else "",
+                neutralize_spreadsheet_cell(rec.organization_name or ""),
+                neutralize_spreadsheet_cell(rec.branch_name or ""),
+                neutralize_spreadsheet_cell(rec.consignment_code or ""),
+                neutralize_spreadsheet_cell(rec.supplier_name or ""),
+                neutralize_spreadsheet_cell(rec.currency or ""),
+                f"{float(rec.invoice_total_value or 0):.2f}",
+                f"{float(rec.items_total_basic or 0):.2f}",
+                f"{float(rec.items_total_vat or 0):.2f}",
+                f"{float(rec.total_expenses or 0):.2f}",
+                f"{float(rec.items_total_landing or 0):.2f}",
+                len(rec.items or []),
+                neutralize_spreadsheet_cell(rec.status or ""),
+                neutralize_spreadsheet_cell(rec.remarks or ""),
+            ])
+        csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        filename = f"local_purchases_{date.today().strftime('%Y%m%d')}.csv"
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     excel_stream = service.export_excel(records)
     filename = f"local_purchases_{date.today().strftime('%Y%m%d')}.xlsx"
     return Response(
